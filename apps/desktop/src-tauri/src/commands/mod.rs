@@ -394,6 +394,9 @@ struct AppStateInner {
     /// or when the desired intent is cleared.
     recovery_attempts: std::sync::atomic::AtomicU32,
     recovery_next_attempt_at: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Session-only consecutive terminal-sample streak for the connected
+    /// profile: gates failed-test failover and recovery attempts.
+    sample_streak: std::sync::Mutex<crate::reconnect::SampleStreak>,
 }
 
 #[derive(Clone)]
@@ -493,6 +496,7 @@ impl AppState {
                 recovery_generation: std::sync::atomic::AtomicU64::new(0),
                 recovery_attempts: std::sync::atomic::AtomicU32::new(0),
                 recovery_next_attempt_at: std::sync::Mutex::new(None),
+                sample_streak: std::sync::Mutex::new(crate::reconnect::SampleStreak::default()),
             }),
         }
     }
@@ -692,6 +696,36 @@ impl AppState {
         self.inner
             .recovery_generation
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record a terminal sample for the connected profile. Returns `true`
+    /// once the consecutive failed samples reach `threshold`; any passing
+    /// sample resets the failed streak. `expected_id` guards against stale
+    /// events for a different connected profile.
+    pub(crate) fn record_sample_streak(
+        &self,
+        expected_id: Option<&str>,
+        event_id: &str,
+        failed: bool,
+        threshold: u32,
+    ) -> bool {
+        let mut streak = self
+            .inner
+            .sample_streak
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if expected_id != Some(event_id) {
+            return false;
+        }
+        streak.record(failed, threshold)
+    }
+
+    pub(crate) fn reset_sample_streak(&self) {
+        self.inner
+            .sample_streak
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset();
     }
 
     /// Current consecutive recovery failure count.
@@ -1305,6 +1339,7 @@ mod tests {
         {
             let mut settings = settings_repo::get(&conn).expect("settings");
             settings.reconnect_instant_on_failed_test = true;
+            settings.reconnect_recovery_threshold = 1;
             settings.system_proxy_enabled = false;
             settings_repo::update(&conn, &settings).expect("update settings");
         }
@@ -1554,6 +1589,7 @@ mod tests {
         {
             let mut settings = settings_repo::get(&conn).expect("settings");
             settings.reconnect_instant_on_failed_test = flag;
+            settings.reconnect_recovery_threshold = 1;
             settings.system_proxy_enabled = false;
             settings_repo::update(&conn, &settings).expect("update settings");
         }
@@ -1603,6 +1639,7 @@ mod tests {
         {
             let mut settings = settings_repo::get(&conn).expect("settings");
             settings.reconnect_instant_on_failed_test = true;
+            settings.reconnect_recovery_threshold = 2;
             settings.system_proxy_enabled = false;
             settings.local_proxy_port = i64::from(port);
             settings_repo::update(&conn, &settings).expect("update settings");
@@ -1624,6 +1661,9 @@ mod tests {
         assert_eq!(state.recovery_attempts(), 1);
         assert_eq!(runtime_status(&state).await, ConnectionStatus::Faulted);
         state.reset_recovery_backoff();
+        // First tick raises the failed-sample streak to 1 (threshold 2).
+        assert!(!recovery_tick(&state, generation).await);
+        assert_eq!(runtime_status(&state).await, ConnectionStatus::Faulted);
         assert!(
             recovery_tick(&state, generation).await,
             "recovery should connect"
@@ -1822,6 +1862,7 @@ mod tests {
         {
             let mut settings = settings_repo::get(&conn).expect("settings");
             settings.reconnect_instant_on_failed_test = true;
+            settings.reconnect_recovery_threshold = 1;
             settings.system_proxy_enabled = false;
             // Port 0 makes connect_impl fail early (InvalidInput) after
             // recovery_tick has already emitted Reconnecting.
@@ -2324,6 +2365,7 @@ mod tests {
         {
             let mut settings = settings_repo::get(&conn).expect("settings");
             settings.reconnect_instant_on_failed_test = flag;
+            settings.reconnect_recovery_threshold = 1;
             settings.system_proxy_enabled = false;
             settings.local_proxy_port = i64::from(port);
             settings_repo::update(&conn, &settings).expect("update settings");
@@ -2464,6 +2506,7 @@ mod tests {
         {
             let mut settings = settings_repo::get(&conn).expect("settings");
             settings.reconnect_instant_on_failed_test = true;
+            settings.reconnect_recovery_threshold = 1;
             settings.system_proxy_enabled = false;
             settings.local_proxy_port = i64::from(port);
             settings_repo::update(&conn, &settings).expect("update settings");
@@ -3125,6 +3168,7 @@ mod tests {
     fn reconnect_target_rechecks_fresh_runtime_state() {
         let mut settings = Settings::default();
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         let candidates = vec![
             ("p-1".to_string(), 20, true),
@@ -3209,6 +3253,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3248,6 +3293,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3290,6 +3336,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3328,6 +3375,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3363,6 +3411,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 0;
         let original = PreviousProxy::Manual {
             server: "proxy.example:8080".to_string(),
@@ -3401,6 +3450,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 0;
         settings_repo::update(&conn, &settings).expect("update settings");
         let original = PreviousProxy::Manual {
@@ -3440,6 +3490,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
         let original = PreviousProxy::Manual {
@@ -3493,6 +3544,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3533,6 +3585,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3611,6 +3664,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3666,6 +3720,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3701,6 +3756,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3730,6 +3786,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 60;
         settings_repo::update(&conn, &settings).expect("update settings");
 
@@ -3782,6 +3839,7 @@ mod tests {
         ];
         let mut reconnect_settings = settings.clone();
         reconnect_settings.auto_reconnect_enabled = false;
+        reconnect_settings.reconnect_switch_tolerance_ms = 0;
         reconnect_settings.reconnect_cooldown_seconds = 60;
 
         {
@@ -3846,6 +3904,7 @@ mod tests {
         settings.local_proxy_port = i64::from(port);
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
+        settings.reconnect_switch_tolerance_ms = 0;
         settings.reconnect_cooldown_seconds = 0;
         settings_repo::update(&conn, &settings).expect("update settings");
 

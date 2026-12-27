@@ -43,9 +43,11 @@ pub fn decide_reconnect(
         .copied()
         .min_by(|left, right| (left.1, left.0.as_str()).cmp(&(right.1, right.0.as_str())));
 
-    let current_passes =
-        current_id.is_some_and(|id| passing.iter().any(|(profile_id, _, _)| profile_id == id));
-    if !current_passes {
+    let current = passing
+        .iter()
+        .copied()
+        .find(|(profile_id, _, _)| Some(profile_id.as_str()) == current_id);
+    if current.is_none() {
         return match best {
             Some((profile_id, _, _)) => ReconnectDecision::Switch {
                 profile_id: profile_id.clone(),
@@ -54,11 +56,21 @@ pub fn decide_reconnect(
         };
     }
 
-    let Some((best_id, _, _)) = best else {
+    let Some((best_id, best_latency, _)) = best else {
         return ReconnectDecision::None;
     };
     if best_id == current_id.expect("current profile passes") {
         return ReconnectDecision::None;
+    }
+
+    // Stickiness: keep a passing current server when the improvement is below
+    // the tolerance. Ties still favour the current server (id tiebreak would
+    // otherwise switch to a lexicographically smaller id of equal latency).
+    if let Some((_, current_latency, _)) = current {
+        let tolerance = settings.reconnect_switch_tolerance_ms.clamp(0, 5_000) as u64;
+        if current_latency.saturating_sub(*best_latency) <= tolerance {
+            return ReconnectDecision::None;
+        }
     }
 
     let cooldown = Duration::seconds(settings.reconnect_cooldown_seconds.max(0));
@@ -135,6 +147,34 @@ pub fn manual_pin_blocks_switch(
     }
 }
 
+/// Consecutive-sample failure/recovery streak state for one profile.
+/// Session-only: reset on switch, disconnect, pin change and settings update.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SampleStreak {
+    pub failed: u32,
+    pub passed: u32,
+}
+
+impl SampleStreak {
+    /// Record a terminal sample. Returns `true` when the streak just reached
+    /// `threshold` (or already exceeded it on a repeated failure).
+    pub fn record(&mut self, failed: bool, threshold: u32) -> bool {
+        let threshold = threshold.max(1);
+        if failed {
+            self.failed = self.failed.saturating_add(1).min(threshold);
+            self.passed = 0;
+        } else {
+            self.passed = self.passed.saturating_add(1).min(threshold);
+            self.failed = 0;
+        }
+        self.failed >= threshold
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// First recovery retry delay, in seconds.
 pub(crate) const RECOVERY_INITIAL_SECONDS: u64 = 1;
 /// Upper bound on recovery retry delay, in seconds.
@@ -180,6 +220,7 @@ mod tests {
         Settings {
             auto_reconnect_enabled: true,
             reconnect_cooldown_seconds: cooldown_seconds,
+            reconnect_switch_tolerance_ms: 0,
             ..Default::default()
         }
     }
@@ -386,6 +427,65 @@ mod tests {
     fn failed_sample_when_latency_zero_despite_reachable_service() {
         let event = done_event(Some(0), &[("service", true)]);
         assert!(is_failed_sample(&event, Some(&ids(&["service"]))));
+    }
+
+    #[test]
+    fn tolerance_suppresses_small_latency_gain() {
+        let now = utc(NOW);
+        let entries = candidates(&[("current", 100, true), ("best", 60, true)]);
+        let last_switch = now - Duration::seconds(61);
+        let mut cfg = settings(60);
+        cfg.reconnect_switch_tolerance_ms = 50;
+        assert_eq!(
+            decide_reconnect(Some("current"), &entries, &cfg, now, Some(last_switch)),
+            ReconnectDecision::None
+        );
+    }
+
+    #[test]
+    fn tolerance_allows_improvement_above_threshold() {
+        let now = utc(NOW);
+        let entries = candidates(&[("current", 100, true), ("best", 49, true)]);
+        let last_switch = now - Duration::seconds(61);
+        assert_eq!(
+            decide_reconnect(Some("current"), &entries, &settings(60), now, Some(last_switch)),
+            ReconnectDecision::Switch { profile_id: "best".to_string() }
+        );
+    }
+
+    #[test]
+    fn zero_tolerance_switches_on_any_gain() {
+        let now = utc(NOW);
+        let entries = candidates(&[("current", 100, true), ("best", 99, true)]);
+        let mut cfg = settings(60);
+        cfg.reconnect_switch_tolerance_ms = 0;
+        let last_switch = now - Duration::seconds(61);
+        assert_eq!(
+            decide_reconnect(Some("current"), &entries, &cfg, now, Some(last_switch)),
+            ReconnectDecision::Switch { profile_id: "best".to_string() }
+        );
+    }
+
+    #[test]
+    fn streak_reaches_threshold_on_consecutive_failures_only() {
+        let mut streak = SampleStreak::default();
+        assert!(!streak.record(true, 2));
+        assert!(streak.record(true, 2));
+        assert!(!streak.record(false, 2));
+        assert!(!streak.record(true, 2));
+    }
+
+    #[test]
+    fn streak_passes_reset_failed_counter() {
+        let mut streak = SampleStreak::default();
+        streak.record(true, 3);
+        streak.record(true, 3);
+        assert!(!streak.record(false, 3));
+        assert!(!streak.record(true, 3));
+        assert!(!streak.record(true, 3));
+        assert!(streak.record(true, 3));
+        streak.reset();
+        assert_eq!(streak, SampleStreak::default());
     }
 
     #[test]

@@ -127,6 +127,21 @@ Design (status `accepted`):
 `docs/superpowers/specs/2026-12-09-server-probe-details-design.md`. Plan:
 `docs/superpowers/plans/2026-12-09-server-probe-details.md`.
 
+Reconnect hysteresis pass implemented: `reconnectFailedTestThreshold` (default `2`,
+`1..=10`), `reconnectRecoveryThreshold` (default `2`, `1..=10`) and
+`reconnectSwitchToleranceMs` (default `50`, `0..=5000`) — TS camelCase,
+Rust/SQLite `reconnect_failed_test_threshold`,
+`reconnect_recovery_threshold`, `reconnect_switch_tolerance_ms`, persisted via
+`PRAGMA user_version = 12` (v11→v12 additive columns). Instant failed-test
+failover and recovery attempts require consecutive failed terminal samples for
+the connected profile (`SampleStreak`, session-only in `AppState`, reset on
+switch/connect/disconnect/settings update); any passing sample resets the
+streak. `decide_reconnect` suppresses ordinary latency switches when the best
+passing candidate improves on the current passing server by at most
+`reconnectSwitchToleranceMs`; absent-server and failing-current failover are
+unaffected. Manual pin, cooldown, recovery backoff and safe error codes
+unchanged. Manual checklist: `docs/e2e-checklist.md` → "Instant failover checks".
+
 Configurable successful HTTP status codes pass implemented: global setting
 `serviceSuccessStatusCodes` (TS camelCase, Rust/SQLite
 `service_success_status_codes`) defaults to `""`; empty means any 2xx. Value is

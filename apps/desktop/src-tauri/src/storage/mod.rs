@@ -271,6 +271,28 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         )?;
     }
     tx.execute_batch("PRAGMA user_version = 11;")?;
+    let has_failed_test_threshold = if has_settings_table {
+        let mut stmt = tx.prepare("PRAGMA table_info(settings)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for name in columns {
+            if name? == "reconnect_failed_test_threshold" {
+                found = true;
+                break;
+            }
+        }
+        found
+    } else {
+        false
+    };
+    if has_settings_table && !has_failed_test_threshold {
+        tx.execute_batch(
+            "ALTER TABLE settings ADD COLUMN reconnect_failed_test_threshold INTEGER NOT NULL DEFAULT 2;
+             ALTER TABLE settings ADD COLUMN reconnect_recovery_threshold INTEGER NOT NULL DEFAULT 2;
+             ALTER TABLE settings ADD COLUMN reconnect_switch_tolerance_ms INTEGER NOT NULL DEFAULT 50;",
+        )?;
+    }
+    tx.execute_batch("PRAGMA user_version = 12;")?;
     tx.execute_batch(include_str!("schema.sql"))?;
     // Seed the "RU blocked only" preset (inactive, direct catch-all) only on an
     // empty profiles table: existing users must never gain an auto-activated
@@ -313,7 +335,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let has_table: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_tags')",
@@ -354,7 +376,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let value: i64 = conn
             .query_row(
                 "SELECT test_concurrency FROM settings WHERE id = 1",
@@ -392,7 +414,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let value: i64 = conn
             .query_row(
                 "SELECT service_probe_body_bytes FROM settings WHERE id = 1",
@@ -427,7 +449,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let value: i64 = conn
             .query_row(
                 "SELECT reconnect_instant_on_failed_test FROM settings WHERE id = 1",
@@ -465,7 +487,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let settings = super::repos::settings_repo::get(&conn).unwrap();
         assert!(!settings.test_current_server_enabled);
         assert_eq!(settings.test_current_server_interval_seconds, 30);
@@ -523,7 +545,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let result = super::repos::profile_repo::list_service_results(&conn).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].latency_ms, None);
@@ -579,7 +601,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         let value: String = conn
             .query_row(
                 "SELECT service_success_status_codes FROM settings WHERE id = 1",
@@ -640,7 +662,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         assert_eq!(value, 1);
 
         migrate(&conn).unwrap();
@@ -697,7 +719,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
 
         let mut stmt = conn.prepare("PRAGMA table_info(routing_profiles)").unwrap();
         let columns: Vec<String> = stmt
@@ -745,7 +767,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
         assert!(super::routing_repo::get_profile(&conn, "rtp-1")
             .unwrap()
             .is_some());

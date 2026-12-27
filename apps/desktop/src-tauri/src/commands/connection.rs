@@ -539,6 +539,7 @@ pub(crate) async fn disconnect_impl(
     state: &AppState,
 ) -> Result<ConnectionStatePayload, CommandError> {
     state.clear_manual_profile();
+    state.reset_sample_streak();
     // A teardown invalidates the connected server. Stop any in-flight
     // current-server probe through its own cancel watch; this never touches the
     // mass cycle's cancel.
@@ -627,6 +628,7 @@ pub async fn connection_connect(
 ) -> Result<ConnectionStatePayload, CommandError> {
     let _permit = state.connection_permit()?;
     let explicit_profile_id = profile_id.clone();
+    state.reset_sample_streak();
     let result = connect_impl(&state, profile_id).await;
     // Desired-on is set only after a successful manual Connect; a failed
     // connect must leave the intent and the manual pin untouched.
