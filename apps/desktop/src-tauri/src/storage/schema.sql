@@ -1,4 +1,4 @@
-PRAGMA user_version = 11;
+PRAGMA user_version = 12;
 
 CREATE TABLE IF NOT EXISTS subscriptions (
     id TEXT PRIMARY KEY,
@@ -92,6 +92,9 @@ CREATE TABLE IF NOT EXISTS settings (
     auto_reconnect_enabled INTEGER NOT NULL DEFAULT 0,
     reconnect_cooldown_seconds INTEGER NOT NULL DEFAULT 60,
     reconnect_instant_on_failed_test INTEGER NOT NULL DEFAULT 0,
+    reconnect_failed_test_threshold INTEGER NOT NULL DEFAULT 2,
+    reconnect_recovery_threshold INTEGER NOT NULL DEFAULT 2,
+    reconnect_switch_tolerance_ms INTEGER NOT NULL DEFAULT 50,
     ping_url TEXT NOT NULL DEFAULT 'https://www.google.com/generate_204',
     local_proxy_port INTEGER NOT NULL DEFAULT 10808,
     proxy_exclusions TEXT NOT NULL DEFAULT '[]',

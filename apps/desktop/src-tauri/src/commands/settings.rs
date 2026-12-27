@@ -23,6 +23,9 @@ pub struct SettingsPayload {
     pub auto_reconnect_enabled: bool,
     pub reconnect_cooldown_seconds: i64,
     pub reconnect_instant_on_failed_test: bool,
+    pub reconnect_failed_test_threshold: i64,
+    pub reconnect_recovery_threshold: i64,
+    pub reconnect_switch_tolerance_ms: i64,
     pub ping_url: String,
     pub local_proxy_port: i64,
     pub proxy_exclusions: String,
@@ -46,6 +49,9 @@ impl From<Settings> for SettingsPayload {
             auto_reconnect_enabled: value.auto_reconnect_enabled,
             reconnect_cooldown_seconds: value.reconnect_cooldown_seconds,
             reconnect_instant_on_failed_test: value.reconnect_instant_on_failed_test,
+            reconnect_failed_test_threshold: value.reconnect_failed_test_threshold,
+            reconnect_recovery_threshold: value.reconnect_recovery_threshold,
+            reconnect_switch_tolerance_ms: value.reconnect_switch_tolerance_ms,
             ping_url: value.ping_url,
             local_proxy_port: value.local_proxy_port,
             proxy_exclusions: value.proxy_exclusions,
@@ -86,6 +92,9 @@ pub async fn settings_update(
     auto_reconnect_enabled: Option<bool>,
     reconnect_cooldown_seconds: Option<i64>,
     reconnect_instant_on_failed_test: Option<bool>,
+    reconnect_failed_test_threshold: Option<i64>,
+    reconnect_recovery_threshold: Option<i64>,
+    reconnect_switch_tolerance_ms: Option<i64>,
     ping_url: Option<String>,
     local_proxy_port: Option<i64>,
     proxy_exclusions: Option<String>,
@@ -106,6 +115,11 @@ pub async fn settings_update(
     if test_concurrency.is_some_and(|value| !(1..=20).contains(&value)) {
         return Err(CommandError::InvalidInput);
     }
+    validate_hysteresis_settings(
+        reconnect_failed_test_threshold,
+        reconnect_recovery_threshold,
+        reconnect_switch_tolerance_ms,
+    )?;
     if local_proxy_port.is_some_and(|port| !(1..=65535).contains(&port)) {
         return Err(CommandError::InvalidInput);
     }
@@ -155,6 +169,15 @@ pub async fn settings_update(
     if let Some(input) = reconnect_instant_on_failed_test {
         value.reconnect_instant_on_failed_test = input;
     }
+    if let Some(input) = reconnect_failed_test_threshold {
+        value.reconnect_failed_test_threshold = input;
+    }
+    if let Some(input) = reconnect_recovery_threshold {
+        value.reconnect_recovery_threshold = input;
+    }
+    if let Some(input) = reconnect_switch_tolerance_ms {
+        value.reconnect_switch_tolerance_ms = input;
+    }
     if let Some(input) = ping_url {
         value.ping_url = input;
     }
@@ -168,6 +191,7 @@ pub async fn settings_update(
         value.system_proxy_enabled = input;
     }
     settings_repo::update(&conn, &value)?;
+    state.reset_sample_streak();
     if !was_current_server_testing && value.test_current_server_enabled {
         state.reset_current_server_schedule();
     } else if was_current_server_testing && !value.test_current_server_enabled {
@@ -176,6 +200,20 @@ pub async fn settings_update(
         state.cancel_current_probe();
     }
     Ok(value.into())
+}
+
+fn validate_hysteresis_settings(
+    failed_threshold: Option<i64>,
+    recovery_threshold: Option<i64>,
+    switch_tolerance_ms: Option<i64>,
+) -> Result<(), CommandError> {
+    if failed_threshold.is_some_and(|value| !(1..=10).contains(&value))
+        || recovery_threshold.is_some_and(|value| !(1..=10).contains(&value))
+        || switch_tolerance_ms.is_some_and(|value| !(0..=5_000).contains(&value))
+    {
+        return Err(CommandError::InvalidInput);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -274,5 +312,31 @@ mod tests {
             "settings_update Rust arg keys (camelCase) must match SettingsSchema keys"
         );
         assert!(actual.contains("serviceDeepProbeEnabled"));
+        assert!(actual.contains("reconnectFailedTestThreshold"));
+        assert!(actual.contains("reconnectRecoveryThreshold"));
+        assert!(actual.contains("reconnectSwitchToleranceMs"));
+    }
+
+    #[test]
+    fn settings_update_rejects_out_of_range_hysteresis_values() {
+        use super::validate_hysteresis_settings;
+        use crate::commands::CommandError;
+
+        for (failed, recovery, tolerance) in [
+            (Some(0), None, None),
+            (Some(11), None, None),
+            (None, Some(0), None),
+            (None, Some(11), None),
+            (None, None, Some(-1)),
+            (None, None, Some(5_001)),
+        ] {
+            assert!(matches!(
+                validate_hysteresis_settings(failed, recovery, tolerance),
+                Err(CommandError::InvalidInput)
+            ));
+        }
+        assert!(validate_hysteresis_settings(Some(1), Some(10), Some(0)).is_ok());
+        assert!(validate_hysteresis_settings(Some(10), Some(1), Some(5_000)).is_ok());
+        assert!(validate_hysteresis_settings(None, None, None).is_ok());
     }
 }

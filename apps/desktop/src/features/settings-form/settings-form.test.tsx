@@ -29,6 +29,9 @@ const settings = {
   proxyExclusions: "localhost",
   systemProxyEnabled: true,
   reconnectInstantOnFailedTest: false,
+  reconnectFailedTestThreshold: 2,
+  reconnectRecoveryThreshold: 2,
+  reconnectSwitchToleranceMs: 50,
 };
 
 describe("SettingsForm", () => {
@@ -79,6 +82,39 @@ describe("SettingsForm", () => {
     })) as HTMLInputElement;
     expect(input.min).toBe("1");
     expect(input.max).toBe("20");
+  });
+
+  it("saves hysteresis thresholds and switch tolerance through settings_update", async () => {
+    render(<SettingsForm />);
+
+    const failed = (await screen.findByRole("spinbutton", {
+      name: /failed test threshold/i,
+    })) as HTMLInputElement;
+    const recovery = screen.getByRole("spinbutton", { name: /recovery threshold/i }) as HTMLInputElement;
+    const tolerance = screen.getByRole("spinbutton", { name: /switch tolerance/i }) as HTMLInputElement;
+    expect(failed.value).toBe("2");
+    expect(recovery.value).toBe("2");
+    expect(tolerance.value).toBe("50");
+    expect(failed.min).toBe("1");
+    expect(failed.max).toBe("10");
+    expect(tolerance.min).toBe("0");
+    expect(tolerance.max).toBe("5000");
+
+    fireEvent.change(failed, { target: { value: "3" } });
+    fireEvent.change(recovery, { target: { value: "4" } });
+    fireEvent.change(tolerance, { target: { value: "100" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+
+    await waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "settings_update",
+        expect.objectContaining({
+          reconnectFailedTestThreshold: 3,
+          reconnectRecoveryThreshold: 4,
+          reconnectSwitchToleranceMs: 100,
+        }),
+      ),
+    );
   });
 
   it("persists instant failover toggle through settings_update", async () => {

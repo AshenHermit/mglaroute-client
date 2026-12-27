@@ -35,6 +35,9 @@ type NumberField =
   | "serviceProbeBodyBytes"
   | "testConcurrency"
   | "reconnectCooldownSeconds"
+  | "reconnectFailedTestThreshold"
+  | "reconnectRecoveryThreshold"
+  | "reconnectSwitchToleranceMs"
   | "localProxyPort";
 
 const NUMBER_FIELDS: readonly NumberField[] = [
@@ -44,6 +47,9 @@ const NUMBER_FIELDS: readonly NumberField[] = [
   "serviceProbeBodyBytes",
   "testConcurrency",
   "reconnectCooldownSeconds",
+  "reconnectFailedTestThreshold",
+  "reconnectRecoveryThreshold",
+  "reconnectSwitchToleranceMs",
   "localProxyPort",
 ];
 
@@ -392,6 +398,48 @@ export function SettingsForm() {
                 checked={form.reconnectInstantOnFailedTest}
                 label="Reconnect instantly on failed test"
                 onCheckedChange={toggle("reconnectInstantOnFailedTest")}
+              />
+            </SettingRow>
+            <SettingRow
+              title="Failed test threshold"
+              description="Consecutive failed samples for the connected server before instant failover (1-10)."
+              htmlFor={slug("Failed test threshold")}
+            >
+              <NumberInput
+                label="Failed test threshold"
+                placeholder="1-10"
+                value={numberValue("reconnectFailedTestThreshold")}
+                onChange={setNumber("reconnectFailedTestThreshold")}
+                min={1}
+                max={10}
+              />
+            </SettingRow>
+            <SettingRow
+              title="Recovery threshold"
+              description="Consecutive failed samples before a recovery attempt (1-10)."
+              htmlFor={slug("Recovery threshold")}
+            >
+              <NumberInput
+                label="Recovery threshold"
+                placeholder="1-10"
+                value={numberValue("reconnectRecoveryThreshold")}
+                onChange={setNumber("reconnectRecoveryThreshold")}
+                min={1}
+                max={10}
+              />
+            </SettingRow>
+            <SettingRow
+              title="Switch tolerance (ms)"
+              description="Keep current server unless a better one is faster by more than this many ms (0-5000)."
+              htmlFor={slug("Switch tolerance (ms)")}
+            >
+              <NumberInput
+                label="Switch tolerance (ms)"
+                placeholder="0-5000"
+                value={numberValue("reconnectSwitchToleranceMs")}
+                onChange={setNumber("reconnectSwitchToleranceMs")}
+                min={0}
+                max={5000}
               />
             </SettingRow>
             <SettingRow

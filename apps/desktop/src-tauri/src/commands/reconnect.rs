@@ -364,14 +364,11 @@ pub(crate) async fn recovery_tick(state: &AppState, generation: u64) -> bool {
     if !settings.reconnect_instant_on_failed_test {
         return false;
     }
-    let status = {
+    let (status, profile_id) = {
         let runtime = state.inner.runtime.lock().await;
-        runtime.connection.status
+        (runtime.connection.status, runtime.connection.profile_id.clone())
     };
     if status != ConnectionStatus::Faulted && status != ConnectionStatus::Disconnected {
-        return false;
-    }
-    if !state.recovery_due() {
         return false;
     }
     let Some(_permit) = state.try_connection_permit() else {
@@ -382,12 +379,24 @@ pub(crate) async fn recovery_tick(state: &AppState, generation: u64) -> bool {
         );
         return false;
     };
+    // Recovery attempts require `reconnect_recovery_threshold` consecutive
+    // failed samples for the previously connected profile in addition to the
+    // bounded backoff deadline. A passing sample resets the streak.
+    if !state.recovery_due() {
+        return false;
+    }
+    let recovery_threshold = settings.reconnect_recovery_threshold.clamp(1, 10) as u32;
+    if let Some(id) = profile_id.as_deref() {
+        if !state.record_sample_streak(Some(id), id, true, recovery_threshold) {
+            return false;
+        }
+    }
     // Revalidate after permit + generation: a manual Disconnect bumps the
     // generation and clears desired-on, so a stale tick must not proceed.
     if !state.desired_connected() || state.recovery_generation() != generation {
         return false;
     }
-    let (profile_id, current_status) = {
+    let (_previous_profile_id, current_status) = {
         let runtime = state.inner.runtime.lock().await;
         (
             runtime.connection.profile_id.clone(),
@@ -468,6 +477,7 @@ pub(crate) async fn recovery_tick(state: &AppState, generation: u64) -> bool {
     }
     match connect_impl(state, Some(target)).await {
         Ok(_) => {
+            state.reset_sample_streak();
             state.reset_recovery_backoff();
             true
         }

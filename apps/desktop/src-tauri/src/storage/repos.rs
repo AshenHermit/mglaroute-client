@@ -130,6 +130,15 @@ fn settings_from_row(row: &Row<'_>) -> Result<Settings> {
         auto_reconnect_enabled: row.get("auto_reconnect_enabled")?,
         reconnect_cooldown_seconds: row.get("reconnect_cooldown_seconds")?,
         reconnect_instant_on_failed_test: row.get("reconnect_instant_on_failed_test")?,
+        reconnect_failed_test_threshold: row
+            .get::<_, i64>("reconnect_failed_test_threshold")?
+            .clamp(1, 10),
+        reconnect_recovery_threshold: row
+            .get::<_, i64>("reconnect_recovery_threshold")?
+            .clamp(1, 10),
+        reconnect_switch_tolerance_ms: row
+            .get::<_, i64>("reconnect_switch_tolerance_ms")?
+            .clamp(0, 5_000),
         ping_url: row.get("ping_url")?,
         local_proxy_port: row.get("local_proxy_port")?,
         proxy_exclusions: row.get("proxy_exclusions")?,
@@ -545,9 +554,11 @@ pub mod settings_repo {
               test_current_server_interval_seconds, test_timeout_ms, service_probe_body_bytes, \
              service_success_status_codes, service_probe_deep_enabled, test_concurrency, \
              auto_reconnect_enabled, reconnect_cooldown_seconds, \
-             reconnect_instant_on_failed_test, ping_url, local_proxy_port, \
-             proxy_exclusions, system_proxy_enabled) \
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             reconnect_instant_on_failed_test, reconnect_failed_test_threshold, \
+             reconnect_recovery_threshold, reconnect_switch_tolerance_ms, \
+             ping_url, local_proxy_port, proxy_exclusions, system_proxy_enabled) \
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 value.auto_refetch_enabled,
                 value.refetch_interval_minutes,
@@ -563,6 +574,9 @@ pub mod settings_repo {
                 value.auto_reconnect_enabled,
                 value.reconnect_cooldown_seconds,
                 value.reconnect_instant_on_failed_test,
+                value.reconnect_failed_test_threshold,
+                value.reconnect_recovery_threshold,
+                value.reconnect_switch_tolerance_ms,
                 value.ping_url,
                 value.local_proxy_port,
                 value.proxy_exclusions,
@@ -589,6 +603,15 @@ pub mod settings_repo {
         value.test_current_server_interval_seconds = value
             .test_current_server_interval_seconds
             .clamp(1, 86_400);
+        value.reconnect_failed_test_threshold = value
+            .reconnect_failed_test_threshold
+            .clamp(1, 10);
+        value.reconnect_recovery_threshold = value
+            .reconnect_recovery_threshold
+            .clamp(1, 10);
+        value.reconnect_switch_tolerance_ms = value
+            .reconnect_switch_tolerance_ms
+            .clamp(0, 5_000);
         let changed = conn.execute(
             "UPDATE settings SET auto_refetch_enabled = ?1, refetch_interval_minutes = ?2, \
              auto_test_enabled = ?3, test_interval_minutes = ?4, test_current_server_enabled = ?5, \
@@ -596,8 +619,10 @@ pub mod settings_repo {
              service_probe_body_bytes = ?8, service_success_status_codes = ?9, \
              service_probe_deep_enabled = ?10, test_concurrency = ?11, \
              auto_reconnect_enabled = ?12, reconnect_cooldown_seconds = ?13, \
-             reconnect_instant_on_failed_test = ?14, ping_url = ?15, local_proxy_port = ?16, \
-             proxy_exclusions = ?17, system_proxy_enabled = ?18 \
+             reconnect_instant_on_failed_test = ?14, reconnect_failed_test_threshold = ?15, \
+             reconnect_recovery_threshold = ?16, reconnect_switch_tolerance_ms = ?17, \
+             ping_url = ?18, local_proxy_port = ?19, \
+             proxy_exclusions = ?20, system_proxy_enabled = ?21 \
              WHERE id = 1",
             params![
                 value.auto_refetch_enabled,
@@ -614,6 +639,9 @@ pub mod settings_repo {
                 value.auto_reconnect_enabled,
                 value.reconnect_cooldown_seconds,
                 value.reconnect_instant_on_failed_test,
+                value.reconnect_failed_test_threshold,
+                value.reconnect_recovery_threshold,
+                value.reconnect_switch_tolerance_ms,
                 value.ping_url,
                 value.local_proxy_port,
                 value.proxy_exclusions,

@@ -341,6 +341,7 @@ pub(crate) async fn apply_reconnect(
         last_switch,
     ) {
         ReconnectDecision::Switch { profile_id } => {
+            state.reset_sample_streak();
             connect_impl(state, Some(profile_id)).await?;
             // Cooldown starts when the switch actually happened, not when the
             // decision was computed (the 1 s loop may pass a stale timestamp).
@@ -410,7 +411,15 @@ async fn probe_switch_plan(
                 .map(|service| service.id)
                 .collect()
         };
-        if !is_failed_sample(event, Some(&enabled_ids)) {
+        let failed_sample = is_failed_sample(event, Some(&enabled_ids));
+        let threshold = settings.reconnect_failed_test_threshold.clamp(1, 10) as u32;
+        let reached = state.record_sample_streak(
+            current_id.as_deref(),
+            &event.profile_id,
+            failed_sample,
+            threshold,
+        );
+        if !reached {
             return Ok(None);
         }
         // Current failed. Pick best from samples already received in this
@@ -521,6 +530,7 @@ async fn apply_probe_switch_plan(
     let Some(_permit) = state.try_connection_permit() else {
         return Ok(());
     };
+    state.reset_sample_streak();
     let still_current = {
         let runtime = state.inner.runtime.lock().await;
         runtime.connection.status == ConnectionStatus::Connected
@@ -1224,6 +1234,7 @@ mod tests {
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
         settings.reconnect_instant_on_failed_test = flag;
+        settings.reconnect_failed_test_threshold = 1;
         settings.reconnect_cooldown_seconds = 3600;
         settings_repo::update(&conn, &settings).expect("update settings");
         profile_repo::set_result(&conn, "current", None, false, Utc::now())
@@ -1255,6 +1266,7 @@ mod tests {
         settings.system_proxy_enabled = true;
         settings.auto_reconnect_enabled = true;
         settings.reconnect_instant_on_failed_test = true;
+        settings.reconnect_failed_test_threshold = 2;
         settings.reconnect_cooldown_seconds = 3600;
         settings_repo::update(&conn, &settings).expect("update settings");
         profile_repo::set_result(&conn, "fast", Some(1), true, Utc::now())
@@ -1284,6 +1296,14 @@ mod tests {
                 .push(("fast".to_string(), 5, true));
         }
 
+        // Default threshold is 2 consecutive failed samples.
+        reconnect_on_failed_test(&state, &settings, &failed_event("current"))
+            .await
+            .expect("first failure stays");
+        assert_eq!(
+            state.inner.runtime.lock().await.connection.profile_id.as_deref(),
+            Some("current")
+        );
         reconnect_on_failed_test(&state, &settings, &failed_event("current"))
             .await
             .expect("instant switch");
@@ -1911,6 +1931,7 @@ mod tests {
             settings.system_proxy_enabled = true;
             settings.auto_reconnect_enabled = false;
             settings.reconnect_instant_on_failed_test = true;
+            settings.reconnect_failed_test_threshold = 1;
             settings.reconnect_cooldown_seconds = 3600;
             settings.test_timeout_ms = 10;
             settings.ping_url = "http://127.0.0.1:1/generate_204".to_string();
@@ -1990,6 +2011,7 @@ mod tests {
             system_proxy_enabled: true,
             auto_reconnect_enabled: true,
             reconnect_instant_on_failed_test: true,
+            reconnect_failed_test_threshold: 1,
             reconnect_cooldown_seconds: 3600,
             ..Settings::default()
         };

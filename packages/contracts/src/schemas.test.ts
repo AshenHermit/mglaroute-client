@@ -195,6 +195,9 @@ describe("contract schemas", () => {
         autoReconnectEnabled: false,
         reconnectCooldownSeconds: 60,
         reconnectInstantOnFailedTest: false,
+        reconnectFailedTestThreshold: 2,
+        reconnectRecoveryThreshold: 2,
+        reconnectSwitchToleranceMs: 50,
         pingUrl: "https://www.google.com/generate_204",
         localProxyPort: 10808,
         proxyExclusions: "[]",
@@ -217,6 +220,9 @@ describe("contract schemas", () => {
         autoReconnectEnabled: true,
         reconnectCooldownSeconds: 60,
         reconnectInstantOnFailedTest: true,
+        reconnectFailedTestThreshold: 2,
+        reconnectRecoveryThreshold: 2,
+        reconnectSwitchToleranceMs: 50,
         pingUrl: "https://www.google.com/generate_204",
         localProxyPort: 10808,
         proxyExclusions: "[]",
@@ -226,6 +232,20 @@ describe("contract schemas", () => {
     expect(SettingsPatchSchema.parse({ reconnectInstantOnFailedTest: false })).toEqual({
       reconnectInstantOnFailedTest: false,
     });
+    expect(
+      SettingsPatchSchema.parse({
+        reconnectFailedTestThreshold: 3,
+        reconnectRecoveryThreshold: 2,
+        reconnectSwitchToleranceMs: 50,
+      }),
+    ).toEqual({
+      reconnectFailedTestThreshold: 3,
+      reconnectRecoveryThreshold: 2,
+      reconnectSwitchToleranceMs: 50,
+    });
+    expect(() => SettingsPatchSchema.parse({ reconnectFailedTestThreshold: 0 })).toThrow();
+    expect(() => SettingsPatchSchema.parse({ reconnectRecoveryThreshold: 11 })).toThrow();
+    expect(() => SettingsPatchSchema.parse({ reconnectSwitchToleranceMs: 5001 })).toThrow();
     expect(
       SettingsPatchSchema.parse({ testCurrentServerIntervalSeconds: 30 }),
     ).toEqual({ testCurrentServerIntervalSeconds: 30 });
