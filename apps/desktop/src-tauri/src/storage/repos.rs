@@ -7,6 +7,13 @@ pub(crate) fn ts_string(value: &DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buffer = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buffer);
+    buffer.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn ts_param(value: &Option<DateTime<Utc>>) -> Option<String> {
     value.as_ref().map(ts_string)
 }
@@ -59,6 +66,8 @@ fn profile_from_row(row: &Row<'_>) -> Result<Profile> {
         raw_config: row.get("raw_config")?,
         present: row.get("present")?,
         blacklisted: row.get("blacklisted")?,
+        inbound_auth_id: row.get("inbound_auth_id")?,
+        inbound_auth_password: row.get("inbound_auth_password")?,
         tags: Vec::new(),
         latency_ms: row.get("latency_ms")?,
         reachable: row.get("reachable")?,
@@ -143,6 +152,12 @@ fn settings_from_row(row: &Row<'_>) -> Result<Settings> {
         local_proxy_port: row.get("local_proxy_port")?,
         proxy_exclusions: row.get("proxy_exclusions")?,
         system_proxy_enabled: row.get("system_proxy_enabled")?,
+        connection_host: row.get("connection_host")?,
+        remote_dns_enabled: row.get("remote_dns_enabled")?,
+        remote_dns_servers: serde_json::from_str(
+            &row.get::<_, String>("remote_dns_servers")?,
+        )
+        .unwrap_or_default(),
     })
 }
 
@@ -263,9 +278,50 @@ pub mod profile_repo {
                     ts_string(&value.created_at),
                     ts_string(&value.updated_at),
                 ])?;
+                let has_auth: Option<String> = tx
+                    .query_row(
+                        "SELECT inbound_auth_id FROM profiles WHERE id = ?1 OR (subscription_id = ?2 AND server_id = ?3)",
+                        params![value.id, value.subscription_id, value.server_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if has_auth.as_deref().unwrap_or("").is_empty() {
+                    let row_id: String = tx.query_row(
+                        "SELECT id FROM profiles WHERE subscription_id = ?1 AND server_id = ?2",
+                        params![value.subscription_id, value.server_id],
+                        |row| row.get(0),
+                    )?;
+                    ensure_inbound_auth(&tx, &row_id)?;
+                }
             }
         }
         tx.commit()
+    }
+
+    /// Return the profile's stable inbound credentials, generating and storing
+    /// them on first use. Credentials are never overwritten once present.
+    pub fn ensure_inbound_auth(conn: &Connection, id: &str) -> Result<(String, String)> {
+        let existing: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT inbound_auth_id, inbound_auth_password FROM profiles WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((Some(auth_id), Some(auth_password))) = existing {
+            if !auth_id.is_empty() && !auth_password.is_empty() {
+                return Ok((auth_id, auth_password));
+            }
+        }
+        let auth_id = random_hex(16);
+        let auth_password = random_hex(24);
+        conn.execute(
+            "UPDATE profiles SET inbound_auth_id = ?2, inbound_auth_password = ?3, updated_at = ?4 \
+             WHERE id = ?1",
+            params![id, auth_id, auth_password, ts_string(&Utc::now())],
+        )?;
+        Ok((auth_id, auth_password))
     }
 
     pub fn list_present(conn: &Connection) -> Result<Vec<Profile>> {
@@ -556,9 +612,10 @@ pub mod settings_repo {
              auto_reconnect_enabled, reconnect_cooldown_seconds, \
              reconnect_instant_on_failed_test, reconnect_failed_test_threshold, \
              reconnect_recovery_threshold, reconnect_switch_tolerance_ms, \
-             ping_url, local_proxy_port, proxy_exclusions, system_proxy_enabled) \
+             ping_url, local_proxy_port, proxy_exclusions, system_proxy_enabled, \
+             connection_host, remote_dns_enabled, remote_dns_servers) \
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-                     ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 value.auto_refetch_enabled,
                 value.refetch_interval_minutes,
@@ -581,6 +638,9 @@ pub mod settings_repo {
                 value.local_proxy_port,
                 value.proxy_exclusions,
                 value.system_proxy_enabled,
+                value.connection_host,
+                value.remote_dns_enabled,
+                serde_json::to_string(&value.remote_dns_servers).unwrap_or_else(|_| "[]".to_string()),
             ],
         )?;
         Ok(())
@@ -622,7 +682,8 @@ pub mod settings_repo {
              reconnect_instant_on_failed_test = ?14, reconnect_failed_test_threshold = ?15, \
              reconnect_recovery_threshold = ?16, reconnect_switch_tolerance_ms = ?17, \
              ping_url = ?18, local_proxy_port = ?19, \
-             proxy_exclusions = ?20, system_proxy_enabled = ?21 \
+             proxy_exclusions = ?20, system_proxy_enabled = ?21, \
+             connection_host = ?22, remote_dns_enabled = ?23, remote_dns_servers = ?24 \
              WHERE id = 1",
             params![
                 value.auto_refetch_enabled,
@@ -646,6 +707,9 @@ pub mod settings_repo {
                 value.local_proxy_port,
                 value.proxy_exclusions,
                 value.system_proxy_enabled,
+                value.connection_host,
+                value.remote_dns_enabled,
+                serde_json::to_string(&value.remote_dns_servers).unwrap_or_else(|_| "[]".to_string()),
             ],
         )?;
         if changed == 0 {

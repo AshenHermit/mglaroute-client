@@ -19,5 +19,13 @@
   "ping_url": "https://www.google.com/generate_204",
   "local_proxy_port": 10808,
   "proxy_exclusions": "[]",
-  "system_proxy_enabled": true
+  "system_proxy_enabled": true,
+  "connection_host": "127.0.0.1",
+  "remote_dns_enabled": false,
+  "remote_dns_servers": [
+    "https://doh.pub/dns-query",
+    "https://dns.alidns.com/dns-query",
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/dns-query"
+  ]
 }

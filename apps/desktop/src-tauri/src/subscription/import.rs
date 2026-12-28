@@ -77,6 +77,8 @@ pub fn import_subscription_text(
             raw_config: parsed.raw_config.to_string(),
             present: true,
             blacklisted: false,
+            inbound_auth_id: None,
+            inbound_auth_password: None,
             tags: Vec::new(),
             latency_ms: None,
             reachable: false,

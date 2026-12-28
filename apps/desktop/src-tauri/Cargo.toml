@@ -24,6 +24,7 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
+rand = "0.8"
 futures = "0.3"
 thiserror = "2"
 mglaroute-anti-dpi = { path = "../../../packages/anti-dpi" }

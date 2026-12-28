@@ -30,6 +30,9 @@ pub struct SettingsPayload {
     pub local_proxy_port: i64,
     pub proxy_exclusions: String,
     pub system_proxy_enabled: bool,
+    pub connection_host: String,
+    pub remote_dns_enabled: bool,
+    pub remote_dns_servers: Vec<String>,
 }
 
 impl From<Settings> for SettingsPayload {
@@ -56,6 +59,9 @@ impl From<Settings> for SettingsPayload {
             local_proxy_port: value.local_proxy_port,
             proxy_exclusions: value.proxy_exclusions,
             system_proxy_enabled: value.system_proxy_enabled,
+            connection_host: value.connection_host,
+            remote_dns_enabled: value.remote_dns_enabled,
+            remote_dns_servers: value.remote_dns_servers,
         }
     }
 }
@@ -99,6 +105,9 @@ pub async fn settings_update(
     local_proxy_port: Option<i64>,
     proxy_exclusions: Option<String>,
     system_proxy_enabled: Option<bool>,
+    connection_host: Option<String>,
+    remote_dns_enabled: Option<bool>,
+    remote_dns_servers: Option<Vec<String>>,
 ) -> Result<SettingsPayload, CommandError> {
     let _permit = state.permit()?;
 
@@ -123,6 +132,8 @@ pub async fn settings_update(
     if local_proxy_port.is_some_and(|port| !(1..=65535).contains(&port)) {
         return Err(CommandError::InvalidInput);
     }
+    validate_connection_host(connection_host.as_deref())?;
+    validate_remote_dns_servers(remote_dns_servers.as_deref())?;
 
     let conn = state.inner.conn.lock().await;
     let mut value = settings_repo::get(&conn)?;
@@ -190,6 +201,15 @@ pub async fn settings_update(
     if let Some(input) = system_proxy_enabled {
         value.system_proxy_enabled = input;
     }
+    if let Some(input) = connection_host {
+        value.connection_host = input;
+    }
+    if let Some(input) = remote_dns_enabled {
+        value.remote_dns_enabled = input;
+    }
+    if let Some(input) = remote_dns_servers {
+        value.remote_dns_servers = input;
+    }
     settings_repo::update(&conn, &value)?;
     state.reset_sample_streak();
     if !was_current_server_testing && value.test_current_server_enabled {
@@ -200,6 +220,52 @@ pub async fn settings_update(
         state.cancel_current_probe();
     }
     Ok(value.into())
+}
+
+fn validate_connection_host(input: Option<&str>) -> Result<(), CommandError> {
+    if let Some(host) = input {
+        if host != "127.0.0.1" && host != "0.0.0.0" {
+            return Err(CommandError::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+fn validate_remote_dns_servers(input: Option<&[String]>) -> Result<(), CommandError> {
+    let Some(servers) = input else {
+        return Ok(());
+    };
+    if servers.is_empty() {
+        return Err(CommandError::InvalidInput);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for server in servers {
+        let Some(rest) = server.strip_prefix("https://") else {
+            return Err(CommandError::InvalidInput);
+        };
+        if rest.is_empty()
+            || rest.starts_with('/')
+            || rest.contains('@')
+            || rest.contains('?')
+            || rest.contains('#')
+            || rest.contains(char::is_whitespace)
+        {
+            return Err(CommandError::InvalidInput);
+        }
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if host.is_empty() || path.is_empty() || host.contains(':') && host.matches(':').count() > 1 {
+            return Err(CommandError::InvalidInput);
+        }
+        if let Some((_, port)) = host.rsplit_once(':') {
+            if port.is_empty() || port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+                return Err(CommandError::InvalidInput);
+            }
+        }
+        if !seen.insert(server.as_str()) {
+            return Err(CommandError::InvalidInput);
+        }
+    }
+    Ok(())
 }
 
 fn validate_hysteresis_settings(
@@ -315,6 +381,39 @@ mod tests {
         assert!(actual.contains("reconnectFailedTestThreshold"));
         assert!(actual.contains("reconnectRecoveryThreshold"));
         assert!(actual.contains("reconnectSwitchToleranceMs"));
+    }
+
+    #[test]
+    fn validates_connection_host_and_remote_dns_servers() {
+        use super::{validate_connection_host, validate_remote_dns_servers};
+        use crate::commands::CommandError;
+        assert!(validate_connection_host(Some("127.0.0.1")).is_ok());
+        assert!(validate_connection_host(Some("0.0.0.0")).is_ok());
+        for bad in ["localhost", "::", "192.168.0.1", ""] {
+            assert_eq!(
+                validate_connection_host(Some(bad)),
+                Err(CommandError::InvalidInput)
+            );
+        }
+        assert!(validate_remote_dns_servers(Some(&[
+            "https://doh.pub/dns-query".to_string(),
+            "https://dns.google/dns-query".to_string(),
+        ]))
+        .is_ok());
+        for bad in [
+            vec!["http://dns.google/dns-query".to_string()],
+            vec!["https://dns.google/dns-query?x=1".to_string()],
+            vec!["https://user:pw@dns.google/dns-query".to_string()],
+            vec!["https://dns.google/dns-query#frag".to_string()],
+            vec!["8.8.8.8".to_string()],
+            vec!["https://".to_string()],
+            vec![],
+        ] {
+            assert_eq!(
+                validate_remote_dns_servers(Some(&bad)),
+                Err(CommandError::InvalidInput)
+            );
+        }
     }
 
     #[test]
