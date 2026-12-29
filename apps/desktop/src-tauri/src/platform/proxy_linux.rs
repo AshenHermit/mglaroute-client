@@ -391,7 +391,7 @@ mod tests {
         let path = dir.path().join("proxy_previous.json");
         let proxy = LinuxProxy::with_state_file(path.clone());
 
-        proxy.apply(1080, &["example.com".to_string()]).unwrap();
+        proxy.apply("127.0.0.1:1080", &["example.com".to_string()]).unwrap();
         assert_eq!(std::env::var(HTTP_PROXY).unwrap(), "127.0.0.1:1080");
         assert!(std::env::var(NO_PROXY).unwrap().contains("example.com"));
         assert!(path.exists());
@@ -431,7 +431,7 @@ mod tests {
             remove_env_var(name);
         }
         let proxy = LinuxProxy::new();
-        proxy.apply(1080, &[]).unwrap();
+        proxy.apply("127.0.0.1:1080", &[]).unwrap();
         proxy.restore(&PreviousProxy::Direct).unwrap();
         for name in PROXY_VARS {
             assert!(

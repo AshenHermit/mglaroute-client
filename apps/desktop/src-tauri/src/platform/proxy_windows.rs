@@ -111,7 +111,7 @@ impl ProxyBackend for WindowsProxy {
         }
         #[cfg(not(windows))]
         {
-            let _ = (port, exclusions);
+            let _ = (server, exclusions);
             Err(ProxyError::Unsupported)
         }
     }

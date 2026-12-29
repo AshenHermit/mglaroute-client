@@ -175,7 +175,7 @@ export const DEFAULT_SETTINGS: Settings = {
   localProxyPort: defaults.local_proxy_port,
   proxyExclusions: defaults.proxy_exclusions,
   systemProxyEnabled: defaults.system_proxy_enabled,
-  connectionHost: defaults.connection_host,
+  connectionHost: defaults.connection_host === "0.0.0.0" ? "0.0.0.0" : "127.0.0.1",
   remoteDnsEnabled: defaults.remote_dns_enabled,
   remoteDnsServers: defaults.remote_dns_servers,
 };
