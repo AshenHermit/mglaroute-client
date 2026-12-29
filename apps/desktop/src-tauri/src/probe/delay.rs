@@ -17,6 +17,71 @@ pub fn median_latency(samples: &[u64]) -> Option<u64> {
     Some((left / 2) + (right / 2) + ((left % 2 + right % 2) / 2))
 }
 
+/// Result of one status-only GET to the ping URL through the probe proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingOutcome {
+    pub ok: bool,
+    pub elapsed_ms: Option<u64>,
+}
+
+fn build_probe_client(
+    proxy_url: &str,
+    timeout: Duration,
+) -> Option<reqwest::Client> {
+    // Ignore process environment proxy variables. `.no_proxy()` disables
+    // reqwest's automatic environment/system proxy detection; the only proxy
+    // allowed here is the one supplied by the active probe core.
+    let proxy = reqwest::Proxy::all(proxy_url).ok()?.no_proxy(None);
+    reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .timeout(timeout)
+        .build()
+        .ok()
+}
+
+fn log_request_error(error: &reqwest::Error) {
+    let mut chain = error.to_string();
+    let mut src = std::error::Error::source(error);
+    while let Some(cause) = src {
+        chain.push_str(" | ");
+        chain.push_str(&cause.to_string());
+        src = cause.source();
+    }
+    crate::logging::debug_error("measure_delay_reqwest", &chain);
+}
+
+/// One status-only GET to `ping_url` through `proxy_url` with a per-request
+/// timeout. 2xx is a pass; timeout, transport error and non-2xx are failures.
+/// A positive elapsed millisecond count is only recorded on a pass. No URLs
+/// are logged.
+pub async fn ping_once(proxy_url: &str, ping_url: &str, timeout: Duration) -> PingOutcome {
+    let Some(client) = build_probe_client(proxy_url, timeout) else {
+        return PingOutcome {
+            ok: false,
+            elapsed_ms: None,
+        };
+    };
+    let started = Instant::now();
+    match client.get(ping_url).send().await {
+        Ok(response) => {
+            let elapsed_ms = started.elapsed().as_millis();
+            let ok = response.status().is_success();
+            PingOutcome {
+                ok,
+                elapsed_ms: (ok && elapsed_ms > 0).then(|| elapsed_ms as u64),
+            }
+        }
+        Err(error) => {
+            log_request_error(&error);
+            PingOutcome {
+                ok: false,
+                elapsed_ms: None,
+            }
+        }
+    }
+}
+
 /// Collect positive elapsed millisecond counts from two GETs through
 /// `proxy_url`, 100 ms apart. Timeout/error attempts are excluded. No URLs are
 /// logged.
@@ -114,6 +179,47 @@ mod tests {
         assert_eq!(median_latency(&[50, 50, 50]), Some(50));
         assert_eq!(median_latency(&[0, 34]), Some(17));
         assert_eq!(median_latency(&[u64::MAX - 1, u64::MAX]), Some(u64::MAX - 1));
+    }
+
+    #[tokio::test]
+    async fn ping_once_status_only_2xx_passes() {
+        let proxy = spawn_mock_proxy(&[], false);
+        let outcome = ping_once(
+            &proxy,
+            "http://probe.example/generate_204",
+            Duration::from_millis(1000),
+        )
+        .await;
+        assert!(outcome.ok);
+        assert!(outcome.elapsed_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn ping_once_non_2xx_fails() {
+        let proxy = spawn_mock_proxy(&["/generate_204"], false);
+        let outcome = ping_once(
+            &proxy,
+            "http://probe.example/generate_204",
+            Duration::from_millis(1000),
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.elapsed_ms, None);
+    }
+
+    #[tokio::test]
+    async fn ping_once_timeout_fails() {
+        let proxy = spawn_mock_proxy(&[], true);
+        let started = Instant::now();
+        let outcome = ping_once(
+            &proxy,
+            "http://probe.example/generate_204",
+            Duration::from_millis(150),
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.elapsed_ms, None);
+        assert!(started.elapsed() < Duration::from_millis(600));
     }
 
     #[tokio::test]
