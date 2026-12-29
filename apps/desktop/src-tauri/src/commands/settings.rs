@@ -1,7 +1,7 @@
 use serde::Serialize;
 use tauri::State;
 
-use super::{AppState, CommandError};
+use super::{AppState, CommandError, ConnectionStatus};
 use crate::storage::models::Settings;
 use crate::storage::repos::settings_repo;
 
@@ -82,6 +82,7 @@ fn clamp_service_probe_body_bytes(input: i64) -> i64 {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub async fn settings_update(
     state: State<'_, AppState>,
     auto_refetch_enabled: Option<bool>,
@@ -109,7 +110,77 @@ pub async fn settings_update(
     remote_dns_enabled: Option<bool>,
     remote_dns_servers: Option<Vec<String>>,
 ) -> Result<SettingsPayload, CommandError> {
+    settings_update_impl(
+        &state,
+        auto_refetch_enabled,
+        refetch_interval_minutes,
+        auto_test_enabled,
+        test_interval_minutes,
+        test_current_server_enabled,
+        test_current_server_interval_seconds,
+        test_timeout_ms,
+        service_probe_body_bytes,
+        service_success_status_codes,
+        service_deep_probe_enabled,
+        test_concurrency,
+        auto_reconnect_enabled,
+        reconnect_cooldown_seconds,
+        reconnect_instant_on_failed_test,
+        reconnect_failed_test_threshold,
+        reconnect_recovery_threshold,
+        reconnect_switch_tolerance_ms,
+        ping_url,
+        local_proxy_port,
+        proxy_exclusions,
+        system_proxy_enabled,
+        connection_host,
+        remote_dns_enabled,
+        remote_dns_servers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settings_update_impl(
+    state: &AppState,
+    auto_refetch_enabled: Option<bool>,
+    refetch_interval_minutes: Option<i64>,
+    auto_test_enabled: Option<bool>,
+    test_interval_minutes: Option<i64>,
+    test_current_server_enabled: Option<bool>,
+    test_current_server_interval_seconds: Option<i64>,
+    test_timeout_ms: Option<i64>,
+    service_probe_body_bytes: Option<i64>,
+    service_success_status_codes: Option<String>,
+    service_deep_probe_enabled: Option<bool>,
+    test_concurrency: Option<i64>,
+    auto_reconnect_enabled: Option<bool>,
+    reconnect_cooldown_seconds: Option<i64>,
+    reconnect_instant_on_failed_test: Option<bool>,
+    reconnect_failed_test_threshold: Option<i64>,
+    reconnect_recovery_threshold: Option<i64>,
+    reconnect_switch_tolerance_ms: Option<i64>,
+    ping_url: Option<String>,
+    local_proxy_port: Option<i64>,
+    proxy_exclusions: Option<String>,
+    system_proxy_enabled: Option<bool>,
+    connection_host: Option<String>,
+    remote_dns_enabled: Option<bool>,
+    remote_dns_servers: Option<Vec<String>>,
+) -> Result<SettingsPayload, CommandError> {
     let _permit = state.permit()?;
+
+    let (previous_settings, live_profile_id) = {
+        let conn = state.inner.conn.lock().await;
+        let runtime = state.inner.runtime.lock().await;
+        let profile_id = matches!(
+            runtime.connection.status,
+            ConnectionStatus::Connected | ConnectionStatus::Connecting
+        )
+        .then(|| runtime.connection.profile_id.clone())
+        .flatten();
+        (settings_repo::get(&conn)?, profile_id)
+    };
 
     for value in [
         refetch_interval_minutes,
@@ -135,8 +206,10 @@ pub async fn settings_update(
     validate_connection_host(connection_host.as_deref())?;
     validate_remote_dns_servers(remote_dns_servers.as_deref())?;
 
-    let conn = state.inner.conn.lock().await;
-    let mut value = settings_repo::get(&conn)?;
+    let mut value = {
+        let conn = state.inner.conn.lock().await;
+        settings_repo::get(&conn)?
+    };
     let was_current_server_testing = value.test_current_server_enabled;
     if let Some(input) = auto_refetch_enabled {
         value.auto_refetch_enabled = input;
@@ -210,7 +283,10 @@ pub async fn settings_update(
     if let Some(input) = remote_dns_servers {
         value.remote_dns_servers = input;
     }
-    settings_repo::update(&conn, &value)?;
+    {
+        let conn = state.inner.conn.lock().await;
+        settings_repo::update(&conn, &value)?;
+    }
     state.reset_sample_streak();
     if !was_current_server_testing && value.test_current_server_enabled {
         state.reset_current_server_schedule();
@@ -218,6 +294,21 @@ pub async fn settings_update(
         // Feature turned off: stop any in-flight current-server probe. This is
         // the current domain's own cancel, independent of the mass cycle.
         state.cancel_current_probe();
+    }
+    let connection_affecting_change = previous_settings.connection_host != value.connection_host
+        || previous_settings.remote_dns_enabled != value.remote_dns_enabled
+        || previous_settings.remote_dns_servers != value.remote_dns_servers;
+    if connection_affecting_change && !state.inner.android {
+        if let Some(profile_id) = live_profile_id {
+            let _connection_permit = state.connection_permit()?;
+            if let Err(error) =
+                crate::commands::connection::connect_impl(&state, Some(profile_id)).await
+            {
+                let conn = state.inner.conn.lock().await;
+                let restored = settings_repo::update(&conn, &previous_settings);
+                return Err(if restored.is_ok() { error } else { CommandError::Storage });
+            }
+        }
     }
     Ok(value.into())
 }

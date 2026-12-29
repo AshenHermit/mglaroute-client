@@ -348,6 +348,45 @@ fn mixed_inbound(tag: &str, port: u16, listen: &str) -> Value {
     })
 }
 
+fn mixed_inbound_with_auth(
+    tag: &str,
+    port: u16,
+    listen: &str,
+    auth: Option<&(String, String)>,
+) -> Value {
+    let Some((username, password)) = auth else {
+        return mixed_inbound(tag, port, listen);
+    };
+    json!({
+        "tag": tag,
+        "listen": listen,
+        "port": port,
+        "protocol": "mixed",
+        "noauth": false,
+        "settings": {
+            "auth": "password",
+            "noauth": false,
+            "udp": false,
+            "accounts": { username.as_str(): password.as_str() },
+        },
+        "sniffing": {"enabled": false},
+    })
+}
+
+fn doh_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
 fn routing(rules: Vec<Value>) -> Value {
     json!({"domainStrategy": "AsIs", "rules": rules})
 }
@@ -485,9 +524,18 @@ pub fn build_connection_config_with_catch_all<'a>(
     platform: ConnectionPlatform<'a>,
     catch_all_outbound: &str,
 ) -> Result<Value> {
+    let desktop_dns = snapshot
+        .remote_dns
+        .clone()
+        .filter(|servers| !servers.is_empty());
     let (inbound, catch_all_tag, dns_upstreams) = match platform {
         ConnectionPlatform::Desktop => (
-            mixed_inbound("proxy-in", snapshot.proxy_port, "0.0.0.0"),
+            mixed_inbound_with_auth(
+                "proxy-in",
+                snapshot.proxy_port,
+                &snapshot.listen_host,
+                snapshot.inbound_auth.as_ref(),
+            ),
             "proxy-in",
             None,
         ),
@@ -497,8 +545,28 @@ pub fn build_connection_config_with_catch_all<'a>(
         } => (tun_inbound(interface_name), "tun-in", Some(dns_upstreams)),
     };
 
-    let mut routing_rules = Vec::with_capacity(exclusions.len() + rules.len() * 2 + 5);
+    let mut routing_rules = Vec::with_capacity(exclusions.len() + rules.len() * 2 + 8);
     let mut needs_block = false;
+    if desktop_dns.is_some() {
+        // Route all DNS queries through the dns-out module so DoH servers are
+        // used via the proxy outbound instead of leaking to the local resolver.
+        routing_rules.push(json!({
+            "type": "field",
+            "inboundTag": ["dns_out"],
+            "outboundTag": "dns-out",
+        }));
+        // Resolve DoH hostnames directly to avoid a bootstrap loop (dns server
+        // hostnames themselves must not depend on remote DNS).
+        for server in desktop_dns.iter().flatten() {
+            if let Some(host) = doh_host(server) {
+                routing_rules.push(json!({
+                    "type": "field",
+                    "domain": [format!("full:{host}")],
+                    "outboundTag": "direct",
+                }));
+            }
+        }
+    }
     if dns_upstreams.is_some() {
         // Unknown-owner traffic must never learn the proxy exit IP through a
         // direct socket bound to the TUN. Keep this ahead of every other rule.
@@ -579,6 +647,9 @@ pub fn build_connection_config_with_catch_all<'a>(
             "settings": {"address": address, "port": 53},
         }));
     }
+    if desktop_dns.is_some() {
+        outbounds.push(json!({"tag": "dns-out", "protocol": "dns"}));
+    }
     if needs_block {
         outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
     }
@@ -590,6 +661,12 @@ pub fn build_connection_config_with_catch_all<'a>(
         config.insert(
             "dns".to_string(),
             json!({"tag": "dns-out", "servers": dns_upstreams}),
+        );
+    }
+    if let Some(servers) = desktop_dns.as_ref() {
+        config.insert(
+            "dns".to_string(),
+            json!({"tag": "dns_out", "servers": servers}),
         );
     }
     config.insert("outbounds".to_string(), Value::Array(outbounds));
@@ -1301,6 +1378,92 @@ mod tests {
         assert_eq!(inbounds[0]["port"], 10801);
         assert!(!inbounds.iter().any(|inbound| inbound["protocol"] == "tun"));
         assert!(config.get("dns").is_none(), "probe config must have no dns section");
+    }
+
+    #[test]
+    fn desktop_config_honors_host_auth_and_remote_dns() {
+        let profile = vless_profile("a", 443);
+        let snapshot = crate::core::snapshot::snapshot_for_connection(
+            &profile,
+            10808,
+            Path::new("C:/tmp/xray"),
+            "127.0.0.1",
+            Some(("auth-user".to_string(), "auth-pass".to_string())),
+            Some(vec!["https://doh.pub/dns-query".to_string()]),
+        );
+        let config =
+            build_connection_config_with_catch_all(&snapshot, &[], &[], None, ConnectionPlatform::Desktop, "proxy")
+                .expect("config");
+        let inbound = &config["inbounds"][0];
+        assert_eq!(inbound["listen"], "127.0.0.1");
+        assert_eq!(inbound["noauth"], false);
+        assert_eq!(inbound["settings"]["auth"], "password");
+        assert_eq!(inbound["settings"]["udp"], false);
+        assert_eq!(inbound["settings"]["accounts"]["auth-user"], "auth-pass");
+        assert_eq!(config["dns"]["tag"], "dns_out");
+        assert_eq!(config["dns"]["servers"][0], "https://doh.pub/dns-query");
+        assert_eq!(config["routing"]["rules"][0]["inboundTag"][0], "dns_out");
+        assert_eq!(config["routing"]["rules"][0]["outboundTag"], "dns-out");
+        assert!(config["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "dns-out" && o["protocol"] == "dns"));
+        let rules = config["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["outboundTag"] == "direct"
+            && r["domain"].as_array().is_some_and(|d| d[0] == "full:doh.pub")));
+    }
+
+    #[test]
+    fn remote_dns_config_routes_doh_hosts_direct_and_dns_queries_to_dns_out() {
+        let profile = vless_profile("a", 443);
+        let servers = vec![
+            "https://doh.pub/dns-query".to_string(),
+            "https://dns.alidns.com/dns-query".to_string(),
+            "https://cloudflare-dns.com/dns-query".to_string(),
+            "https://dns.google/dns-query".to_string(),
+        ];
+        let snapshot = crate::core::snapshot::snapshot_for_connection(
+            &profile,
+            10808,
+            Path::new("C:/tmp/xray"),
+            "0.0.0.0",
+            Some(("user".to_string(), "pass".to_string())),
+            Some(servers.clone()),
+        );
+        let config = build_connection_config_with_catch_all(
+            &snapshot,
+            &[],
+            &[],
+            None,
+            ConnectionPlatform::Desktop,
+            "proxy",
+        )
+        .expect("config");
+        assert_eq!(config["inbounds"][0]["listen"], "0.0.0.0");
+        assert_eq!(config["dns"]["tag"], "dns_out");
+        assert_eq!(config["dns"]["servers"], serde_json::json!(servers));
+        assert_eq!(config["routing"]["rules"][0]["inboundTag"][0], "dns_out");
+        assert_eq!(config["routing"]["rules"][0]["outboundTag"], "dns-out");
+        assert!(config["outbounds"]
+            .as_array()
+            .expect("outbounds")
+            .iter()
+            .any(|o| o["tag"] == "dns-out" && o["protocol"] == "dns"));
+        let expected_hosts = [
+            "full:doh.pub",
+            "full:dns.alidns.com",
+            "full:cloudflare-dns.com",
+            "full:dns.google",
+        ];
+        let rules = config["routing"]["rules"].as_array().expect("rules");
+        for host in expected_hosts {
+            assert!(
+                rules.iter().any(|r| r["outboundTag"] == "direct"
+                    && r["domain"].as_array().is_some_and(|d| d[0] == host)),
+                "DoH host {host} must resolve directly to avoid bootstrap loop"
+            );
+        }
     }
 
     #[test]

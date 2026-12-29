@@ -32,6 +32,9 @@ const settings = {
   reconnectFailedTestThreshold: 2,
   reconnectRecoveryThreshold: 2,
   reconnectSwitchToleranceMs: 50,
+  connectionHost: "127.0.0.1" as const,
+  remoteDnsEnabled: false,
+  remoteDnsServers: ["https://doh.pub/dns-query"],
 };
 
 describe("SettingsForm", () => {

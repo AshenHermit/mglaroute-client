@@ -9,6 +9,7 @@ import {
   CardTitle,
 } from "../../components/ui/card";
 import { Input } from "../../components/ui/input";
+import { Select, Textarea } from "../../components/ui/field";
 import { Switch } from "../../components/ui/switch";
 import { invoke } from "../../lib/invoke";
 import { useAppStore } from "../../stores/app.store";
@@ -24,7 +25,8 @@ type BooleanField =
   | "autoReconnectEnabled"
   | "systemProxyEnabled"
   | "reconnectInstantOnFailedTest"
-  | "serviceDeepProbeEnabled";
+  | "serviceDeepProbeEnabled"
+  | "remoteDnsEnabled";
 
 // `refetchIntervalMinutes` stays in the settings contract/storage but is not
 // surfaced here: refetch cadence is per subscription (`autoRefetchMinutes`).
@@ -53,7 +55,19 @@ const NUMBER_FIELDS: readonly NumberField[] = [
   "localProxyPort",
 ];
 
-type TextField = "pingUrl" | "proxyExclusions" | "serviceSuccessStatusCodes";
+type TextField =
+  | "pingUrl"
+  | "proxyExclusions"
+  | "serviceSuccessStatusCodes"
+  | "remoteDnsServers";
+
+/** Split the textarea draft into trimmed non-empty DoH URLs. */
+function parseDohServers(value: string): string[] {
+  return value
+    .split(/[\n,]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
 
 function slug(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "-");
@@ -127,6 +141,7 @@ export function SettingsForm() {
   const setNotice = useAppStore((store) => store.setNotice);
   const [form, setForm] = useState<Settings | null>(null);
   const [drafts, setDrafts] = useState<Partial<Record<NumberField, string>>>({});
+  const [remoteDnsDraft, setRemoteDnsDraft] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
@@ -175,14 +190,22 @@ export function SettingsForm() {
 
   const saveAll = async () => {
     if (!form) return;
-    const patch: SettingsPatch = { ...form };
+    const patch: SettingsPatch = {
+      ...form,
+      remoteDnsServers: parseDohServers(
+        remoteDnsDraft ?? form.remoteDnsServers.join("\n"),
+      ),
+    };
     for (const field of NUMBER_FIELDS) {
       const draft = drafts[field];
       if (draft !== undefined && Number.isNaN(Number.parseInt(draft, 10))) {
         delete patch[field];
       }
     }
-    if (await persist(patch)) setDrafts({});
+    if (await persist(patch)) {
+      setDrafts({});
+      setRemoteDnsDraft(null);
+    }
   };
 
   if (loadFailed) {
@@ -232,6 +255,11 @@ export function SettingsForm() {
 
   const setText = (field: TextField) => (value: string) => {
     setForm((current) => (current ? { ...current, [field]: value } : current));
+  };
+
+  const setConnectionHost = (value: string) => {
+    if (value !== "127.0.0.1" && value !== "0.0.0.0") return;
+    setForm((current) => (current ? { ...current, connectionHost: value } : current));
   };
 
   const numberValue = (field: NumberField) => drafts[field] ?? String(form[field]);
@@ -483,6 +511,53 @@ export function SettingsForm() {
                 value={form.proxyExclusions}
                 onChange={(event) => setText("proxyExclusions")(event.target.value)}
                 placeholder="localhost;127.0.0.1"
+              />
+            </SettingRow>
+            <SettingRow
+              title="Connection host"
+              description="Interface the local proxy listens on. LAN access (0.0.0.0) needs a firewall to restrict trusted clients."
+              htmlFor="connection-host"
+            >
+              <Select
+                id="connection-host"
+                value={form.connectionHost}
+                onChange={(event) => setConnectionHost(event.target.value)}
+              >
+                <option value="127.0.0.1">127.0.0.1 (local only)</option>
+                <option value="0.0.0.0">0.0.0.0 (LAN access)</option>
+              </Select>
+            </SettingRow>
+            <SettingRow
+              title="Remote DNS"
+              description="Resolve DNS through DoH servers inside the tunnel instead of system DNS."
+            >
+              <SettingSwitch
+                checked={form.remoteDnsEnabled}
+                label="Remote DNS enabled"
+                onCheckedChange={toggle("remoteDnsEnabled")}
+              />
+            </SettingRow>
+            <SettingRow
+              title="DoH servers"
+              description="One https:// DoH URL per line or comma-separated. Used only when Remote DNS is enabled."
+              htmlFor="remote-dns-servers"
+            >
+              <Textarea
+                id="remote-dns-servers"
+                className="min-w-0"
+                rows={3}
+                disabled={!form.remoteDnsEnabled}
+                value={remoteDnsDraft ?? form.remoteDnsServers.join("\n")}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setRemoteDnsDraft(value);
+                  setForm((current) =>
+                    current
+                      ? { ...current, remoteDnsServers: parseDohServers(value) }
+                      : current,
+                  );
+                }}
+                placeholder="https://doh.pub/dns-query"
               />
             </SettingRow>
           </SettingGroup>

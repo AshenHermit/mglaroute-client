@@ -274,6 +274,22 @@ Four-item 2026-12-24 backlog pass implemented (source:
    warn with `op=dev_seed_db code=<stable code>` and fall back to dev defaults.
    Plan: `docs/superpowers/plans/2026-12-24-dev-data-isolation.md`.
 
+Connection host, Remote DNS and inbound auth pass implemented: global settings
+`connectionHost` (`127.0.0.1` default or `0.0.0.0`), `remoteDnsEnabled`
+(default `false`) and `remoteDnsServers` (four DoH defaults from
+`defaults.json`, `https://` only) persist via `PRAGMA user_version = 13`
+(v12→v13 additive columns). Each profile gets CSPRNG-generated
+`inbound_auth_id` / `inbound_auth_password` once, preserved across refetch;
+desktop connection configs add the `mixed` inbound `auth` object and proxy URLs
+carry `http://<user>:<pass>@<host>:<port>` while OS proxy loopback stays safe.
+Enabling Remote DNS injects `dns` + `dns-out` and direct Freedom rules for DoH
+hostnames into desktop connection configs only; probes and Android configs keep
+no `dns` key. Changing connection host or remote DNS while connected swaps the
+live desktop core in place (rollback on failure); unrelated settings do not
+restart it. Credentials never reach logs, errors, sidecars or frontend settings.
+Spec: `docs/backlog/2026-12-29-connection-host-remote-dns-ready-spec.md`.
+Plan: `docs/superpowers/plans/2026-12-29-connection-host-remote-dns.md`.
+
 ## Stack (fixed by operator)
 
 - pnpm workspace + Nx. Node 22+.

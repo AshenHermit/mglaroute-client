@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::proxy::{
-    override_string, persist_previous, proxy_string, CaptureGate, PreviousProxy, ProxyBackend,
+    override_string, persist_previous, CaptureGate, PreviousProxy, ProxyBackend,
     ProxyError, Result,
 };
 
@@ -80,7 +80,7 @@ impl ProxyBackend for WindowsProxy {
         WindowsProxy::current(self)
     }
 
-    fn apply(&self, port: u16, exclusions: &[String]) -> Result<()> {
+    fn apply(&self, server: &str, exclusions: &[String]) -> Result<()> {
         #[cfg(windows)]
         {
             let mut connected = self
@@ -102,7 +102,7 @@ impl ProxyBackend for WindowsProxy {
             }
 
             set_proxy(&PreviousProxy::Manual {
-                server: proxy_string(port),
+                server: server.to_string(),
                 override_list: override_string(exclusions),
             })?;
             refresh()?;

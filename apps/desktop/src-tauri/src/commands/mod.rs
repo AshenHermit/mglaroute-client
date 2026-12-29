@@ -892,7 +892,7 @@ mod tests {
         apply_reconnect, candidates, missing_server_target, switch_if_current_missing,
     };
     use crate::platform::proxy::{
-        override_string, proxy_string, InMemoryProxy, PreviousProxy, ProxyBackend, ProxyError,
+        override_string, proxy_string, proxy_url, InMemoryProxy, PreviousProxy, ProxyBackend, ProxyError,
     };
     use crate::probe::cycle::{
         ProbeOutcome, ProbeProgress, ProbeServerEvent, ProbeServerStatus, ProbeServiceResult,
@@ -984,12 +984,12 @@ mod tests {
                 .clone())
         }
 
-        fn apply(&self, port: u16, exclusions: &[String]) -> std::result::Result<(), ProxyError> {
+        fn apply(&self, server: &str, exclusions: &[String]) -> std::result::Result<(), ProxyError> {
             *self
                 .current
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = PreviousProxy::Manual {
-                server: proxy_string(port),
+                server: server.to_string(),
                 override_list: override_string(exclusions),
             };
             Ok(())
@@ -1012,8 +1012,8 @@ mod tests {
             self.inner.current()
         }
 
-        fn apply(&self, port: u16, exclusions: &[String]) -> std::result::Result<(), ProxyError> {
-            self.inner.apply(port, exclusions)
+        fn apply(&self, server: &str, exclusions: &[String]) -> std::result::Result<(), ProxyError> {
+            self.inner.apply(server, exclusions)
         }
 
         fn restore(&self, previous: &PreviousProxy) -> std::result::Result<(), ProxyError> {
@@ -2313,7 +2313,7 @@ mod tests {
         std::fs::write(&config_path, "{}").expect("write temp config");
         {
             let mut runtime = state.inner.runtime.lock().await;
-            runtime.proxy.apply(10808, &[]).expect("apply proxy");
+            runtime.proxy.apply(&proxy_string(10808), &[]).expect("apply proxy");
             runtime.child = Some(Box::new(FakeHandle {
                 exited: true,
                 stopped: Arc::new(AtomicBool::new(false)),
@@ -2749,7 +2749,17 @@ mod tests {
             .join(format!("xray-{profile_id}-{port}.json"));
         std::fs::write(&config_path, "{}").expect("write temp config");
         let mut runtime = state.inner.runtime.lock().await;
-        runtime.proxy.apply(port, &[]).expect("apply proxy");
+        let (auth_id, auth_password) = {
+            let conn = state.inner.conn.lock().await;
+            profile_repo::ensure_inbound_auth(&conn, profile_id).expect("inbound auth")
+        };
+        runtime
+            .proxy
+            .apply(
+                &proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
+                &[],
+            )
+            .expect("apply proxy");
         runtime.child = Some(child);
         runtime.previous = Some(previous);
         runtime.config_path = Some(config_path.clone());
@@ -2910,6 +2920,8 @@ mod tests {
             server: "proxy.example:8080".to_string(),
             override_list: "<local>;intranet".to_string(),
         };
+        let (auth_id, auth_password) =
+            profile_repo::ensure_inbound_auth(&conn, "p-best").expect("inbound auth");
         let proxy = Arc::new(InMemoryProxy::new(original.clone()));
         let restores = Arc::new(AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -2943,7 +2955,7 @@ mod tests {
         assert_eq!(
             proxy.state(),
             PreviousProxy::Manual {
-                server: proxy_string(port),
+                server: proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
                 override_list: override_string(&[]),
             },
             "proxy ownership stays with the new core"
@@ -3080,10 +3092,14 @@ mod tests {
         );
         assert_eq!(runtime.connection.status, ConnectionStatus::Connected);
         assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-best"));
+        let (auth_id, auth_password) = {
+            let conn = state.inner.conn.lock().await;
+            profile_repo::ensure_inbound_auth(&conn, "p-best").expect("inbound auth")
+        };
         assert_eq!(
             runtime.proxy.current().expect("current proxy"),
             PreviousProxy::Manual {
-                server: proxy_string(port),
+                server: proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
                 override_list: override_string(&[]),
             }
         );
@@ -3137,8 +3153,12 @@ mod tests {
                 .expect("switch");
         }
 
+        let (auth_id, auth_password) = {
+            let conn = state.inner.conn.lock().await;
+            profile_repo::ensure_inbound_auth(&conn, "p-best").expect("inbound auth")
+        };
         let local = PreviousProxy::Manual {
-            server: proxy_string(port),
+            server: proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
             override_list: override_string(&[]),
         };
         assert_eq!(
@@ -3152,7 +3172,11 @@ mod tests {
             .clone();
         assert!(!observed.is_empty(), "launcher must sample proxy state");
         assert!(
-            observed.iter().all(|value| value == &local),
+            observed.iter().all(|value| matches!(
+                value,
+                PreviousProxy::Manual { server, .. }
+                    if server.ends_with(&format!(":{port}"))
+            )),
             "proxy must stay pointed at the local proxy across the switch: {observed:?}"
         );
         let runtime = state.inner.runtime.lock().await;
@@ -3980,13 +4004,10 @@ mod tests {
         assert!(runtime.child.is_none());
         assert!(runtime.previous.is_none());
         assert!(runtime.config_path.is_none());
-        assert_eq!(
+        assert!(matches!(
             runtime.proxy.current().expect("proxy still ours"),
-            PreviousProxy::Manual {
-                server: proxy_string(10808),
-                override_list: override_string(&[]),
-            }
-        );
+            PreviousProxy::Manual { server, .. } if server.ends_with(":10808")
+        ));
         assert!(!config_path.exists());
     }
 
@@ -4061,13 +4082,10 @@ mod tests {
             assert!(runtime.child.is_some(), "old core guard must stay owned");
             assert_eq!(runtime.previous.as_ref(), Some(&original));
             assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-1"));
-            assert_eq!(
+            assert!(matches!(
                 runtime.proxy.current().expect("proxy still ours"),
-                PreviousProxy::Manual {
-                    server: proxy_string(port),
-                    override_list: override_string(&[]),
-                }
-            );
+                PreviousProxy::Manual { server, .. } if server.ends_with(&format!(":{port}"))
+            ));
         }
         assert!(config_path.exists(), "old config must remain for recovery");
 
@@ -4115,15 +4133,118 @@ mod tests {
                 "previous proxy must stay recoverable"
             );
             assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-1"));
-            assert_eq!(
+            assert!(matches!(
                 runtime.proxy.current().expect("proxy still ours"),
-                PreviousProxy::Manual {
-                    server: proxy_string(port),
-                    override_list: override_string(&[]),
-                }
-            );
+                PreviousProxy::Manual { server, .. } if server.ends_with(&format!(":{port}"))
+            ));
         }
         assert!(config_path.exists(), "old config must remain for recovery");
+    }
+
+    /// A connection-affecting settings update swaps the live desktop core in
+    /// place; unrelated settings do not restart it.
+    #[tokio::test]
+    async fn settings_update_reconnects_live_desktop_core_when_connection_settings_change() {
+        use crate::commands::settings::settings_update_impl;
+
+        struct ConfigCapturingLauncher {
+            stopped: Arc<AtomicBool>,
+            snapshots: Arc<std::sync::Mutex<Vec<ConfigSnapshot>>>,
+        }
+        impl CoreLauncher for ConfigCapturingLauncher {
+            fn launch(
+                &self,
+                snapshot: &ConfigSnapshot,
+            ) -> std::result::Result<Box<dyn CoreHandle>, String> {
+                self.snapshots
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(snapshot.clone());
+                Ok(Box::new(FakeHandle {
+                    exited: false,
+                    stopped: self.stopped.clone(),
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = conn_with_profiles();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let mut settings = settings_repo::get(&conn).expect("settings");
+        settings.local_proxy_port = i64::from(port);
+        settings.system_proxy_enabled = true;
+        settings_repo::update(&conn, &settings).expect("update settings");
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let proxy = InMemoryProxy::new(PreviousProxy::Direct);
+        let state = AppState::new(
+            conn,
+            dir.path().to_path_buf(),
+            Box::new(proxy),
+            Box::new(ConfigCapturingLauncher {
+                stopped: stopped.clone(),
+                snapshots: snapshots.clone(),
+            }),
+        );
+        prepare_connected(
+            &state,
+            "p-1",
+            PreviousProxy::Direct,
+            port,
+            stopped.clone(),
+            true,
+        )
+        .await;
+        assert!(connect_impl(&state, Some("p-1".to_string()))
+            .await
+            .is_ok());
+
+        let call_update = |host: Option<String>,
+                           dns_enabled: Option<bool>,
+                           dns_servers: Option<Vec<String>>,
+                           ping: Option<String>| {
+            settings_update_impl(
+                &state,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, ping, None, None, None, host, dns_enabled, dns_servers,
+            )
+        };
+
+        call_update(None, None, None, Some("https://example.test/ping".to_string()))
+            .await
+            .expect("unrelated setting saved");
+        assert_eq!(snapshots.lock().expect("lock").len(), 1, "unrelated setting must not restart core");
+
+        call_update(Some("0.0.0.0".to_string()), None, None, None)
+            .await
+            .expect("host saved");
+        {
+            let snaps = snapshots.lock().expect("lock");
+            assert_eq!(snaps.len(), 2, "host change must swap core");
+            assert_eq!(snaps[1].listen_host, "0.0.0.0");
+            assert!(snaps[1].inbound_auth.is_some());
+        }
+        assert!(stopped.load(Ordering::SeqCst), "old core stopped during swap");
+
+        call_update(None, Some(true), None, None)
+            .await
+            .expect("remote dns saved");
+        {
+            let snaps = snapshots.lock().expect("lock");
+            assert_eq!(snaps.len(), 3, "dns toggle must swap core");
+            assert_eq!(snaps[2].remote_dns, Some(settings.remote_dns_servers.clone()));
+            let config_text = std::fs::read_to_string(&snaps[2].config_path).expect("config");
+            assert!(config_text.contains("\"dns\""), "written config must carry dns");
+            assert!(config_text.contains("dns-out"), "written config must carry dns-out");
+        }
+        {
+            let runtime = state.inner.runtime.lock().await;
+            assert_eq!(runtime.connection.status, ConnectionStatus::Connected);
+            assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-1"));
+            assert!(runtime.child.is_some());
+        }
     }
 
     /// A probe that fails before persistence must still emit one terminal

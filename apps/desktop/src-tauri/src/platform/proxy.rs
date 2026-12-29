@@ -42,13 +42,29 @@ pub trait ProxyBackend {
     /// Read the state that a subsequent `apply` will overwrite. The command
     /// layer captures this before connecting so `restore` can put it back.
     fn current(&self) -> Result<PreviousProxy>;
-    fn apply(&self, port: u16, exclusions: &[String]) -> Result<()>;
+    fn apply(&self, server: &str, exclusions: &[String]) -> Result<()>;
     fn restore(&self, previous: &PreviousProxy) -> Result<()>;
 }
 
 /// WinInet `ProxyServer` value for a local xray `mixed` inbound.
 pub fn proxy_string(port: u16) -> String {
     format!("127.0.0.1:{port}")
+}
+
+/// OS-proxy server string for a local xray `mixed` inbound.
+///
+/// `host` is the configured listen host (`127.0.0.1` or `0.0.0.0`). The OS
+/// proxy always points at loopback because it runs on the same machine, so a
+/// wildcard listen host maps back to `127.0.0.1`. When inbound auth is enabled,
+/// the credentials are embedded as `user:pass@host:port`.
+pub fn proxy_url(host: &str, port: u16, auth: Option<(&str, &str)>) -> String {
+    let host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
+    match auth {
+        Some((user, pass)) if !user.is_empty() && !pass.is_empty() => {
+            format!("{user}:{pass}@{host}:{port}")
+        }
+        _ => format!("{host}:{port}"),
+    }
 }
 
 /// WinInet `ProxyOverride` value. `<local>` is always first (loopback bypass),
@@ -152,13 +168,13 @@ impl ProxyBackend for InMemoryProxy {
         Ok(self.state())
     }
 
-    fn apply(&self, port: u16, exclusions: &[String]) -> Result<()> {
+    fn apply(&self, server: &str, exclusions: &[String]) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *state = PreviousProxy::Manual {
-            server: proxy_string(port),
+            server: server.to_string(),
             override_list: override_string(exclusions),
         };
         Ok(())
@@ -269,7 +285,7 @@ mod tests {
         let backend = InMemoryProxy::new(original.clone());
 
         backend
-            .apply(10808, &["example.com".to_string()])
+            .apply(&proxy_string(10808), &["example.com".to_string()])
             .expect("apply");
         match backend.state() {
             PreviousProxy::Manual { server, override_list } => {
@@ -286,5 +302,19 @@ mod tests {
 
         backend.restore(&original).expect("restore");
         assert_eq!(backend.state(), original);
+    }
+
+    #[test]
+    fn proxy_url_embeds_auth_and_uses_loopback_for_wildcard() {
+        assert_eq!(proxy_url("127.0.0.1", 10808, None), "127.0.0.1:10808");
+        assert_eq!(proxy_url("0.0.0.0", 10808, None), "127.0.0.1:10808");
+        assert_eq!(
+            proxy_url("0.0.0.0", 10808, Some(("u", "p"))),
+            "u:p@127.0.0.1:10808"
+        );
+        assert_eq!(
+            proxy_url("127.0.0.1", 10808, Some(("u", "p"))),
+            "u:p@127.0.0.1:10808"
+        );
     }
 }

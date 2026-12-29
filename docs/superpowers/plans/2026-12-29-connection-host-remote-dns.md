@@ -51,7 +51,7 @@
   - `PRAGMA user_version = 13`.
   - Validators `validate_connection_host`, `validate_remote_dns_servers`.
 
-- [ ] **Step 1: Add failing storage + settings tests**
+- [x] **Step 1: Add failing storage + settings tests**
 
 In `apps/desktop/src-tauri/src/storage/mod.rs` tests, add:
 ```rust
@@ -123,21 +123,21 @@ fn validates_connection_host_and_remote_dns_servers() {
     assert!(validate_remote_dns_servers(Some(&[])).is_err());
 }
 ```
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib migrates_v12_to_v13 -- --test-threads=1`
 Expected: FAIL (columns/methods missing).
-- [ ] **Step 3: Implement schema v13, defaults and validation**
+- [x] **Step 3: Implement schema v13, defaults and validation**
 
 Add to `defaults.json`: `"connection_host": "127.0.0.1"`, `"remote_dns_enabled": false`, `"remote_dns_servers": ["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query", "https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query"]`.
 Set `schema.sql` `PRAGMA user_version = 13`, add `connection_host TEXT NOT NULL DEFAULT '127.0.0.1'`, `remote_dns_enabled INTEGER NOT NULL DEFAULT 0`, `remote_dns_servers TEXT NOT NULL DEFAULT '[]'` to `settings`, and `inbound_auth_id TEXT`, `inbound_auth_password TEXT` to `profiles`.
 In `migrate`, after v12 block add a v12→v13 additive `ALTER TABLE` block guarded by `PRAGMA table_info` for the four columns, then `PRAGMA user_version = 13;`. Historical v1..v12 assertions in tests expect 12 — update those assertions to 13.
 Extend `SettingsDefaults`, `Settings`, `settings_from_row`, `settings_repo::insert_row/update_row`, `profile_from_row`, `SettingsPayload` and `SettingsUpdatePatch`. Implement `validate_connection_host(Option<&str>) -> Result<(), CommandError>` (only exact loopback/wildcard) and `validate_remote_dns_servers(Option<&[String]>) -> Result<(), CommandError>` (non-empty, each parses as `https://` URL with host, `/`-path, no userinfo/query/fragment, no duplicate); call both from `settings_update` before persisting, and normalize `remote_dns_servers` through serde_json on write/read.
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- --test-threads=1`
 Expected: PASS (all existing + new tests).
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `git add apps/desktop/src-tauri/src/storage apps/desktop/src-tauri/src/commands/settings.rs; git commit -m "feat: add connection host, remote DNS and inbound auth columns"`
 
@@ -153,7 +153,7 @@ Expected: PASS (all existing + new tests).
 - Consumes: `defaults.json` (imported in `schemas.ts`).
 - Produces: `SettingsSchema` / `SettingsPatchSchema` fields `connectionHost: z.enum(["127.0.0.1", "0.0.0.0"])`, `remoteDnsEnabled: z.boolean()`, `remoteDnsServers: z.array(z.string())` with defaults from `defaults.json`; Settings UI controls for all three.
 
-- [ ] **Step 1: Write failing contract test**
+- [x] **Step 1: Write failing contract test**
 
 Create `packages/contracts/src/settings-connection.test.ts`:
 ```ts
@@ -174,19 +174,19 @@ describe("connection settings contracts", () => {
   });
 });
 ```
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `pnpm vitest run packages/contracts/src/settings-connection.test.ts`
 Expected: FAIL (`connectionHost` missing).
-- [ ] **Step 3: Implement schemas + UI**
+- [x] **Step 3: Implement schemas + UI**
 
 Add the three fields to `SettingsSchema` and `SettingsPatchSchema` using `defaults.connection_host`, `defaults.remote_dns_enabled`, `defaults.remote_dns_servers` (mirror Rust validation with Zod `.url()` + `startsWith("https://")` on each entry, non-empty).
 In `SettingsForm.tsx`: extend `TextField` with `"connectionHost"` and `"remoteDnsServers"`, `BooleanField` with `"remoteDnsEnabled"`; add a `Connection host` select (`127.0.0.1` = local only, `0.0.0.0` = LAN access, with note that firewall must restrict LAN clients) and a `Remote DNS` group with enable switch plus a newline/comma-separated `DoH servers` textarea/input (one URL per line, prefilled with defaults, disabled when off). Use existing `SettingGroup`/`SettingRow`/`Input`/`Switch` primitives; persist via `saveAll` (text field state) and `toggle` (switch state with rollback). Never display auth credentials.
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `pnpm vitest run packages/contracts/src/settings-connection.test.ts` and `pnpm test`
 Expected: PASS.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `git add packages/contracts apps/desktop/src/features/settings-form/SettingsForm.tsx; git commit -m "feat: expose connection host and remote DNS in settings"`
 
@@ -203,7 +203,7 @@ Expected: PASS.
 - Consumes: `Profile`, `profile_repo::upsert_many`.
 - Produces: `profile_repo::ensure_inbound_auth(conn, id) -> rusqlite::Result<(String, String)>` (returns existing or freshly generated credentials), `auth_id: String` and `auth_password: String` non-empty on every desktop profile inserted through `upsert_many`.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 In `apps/desktop/src-tauri/src/storage/repos.rs` tests:
 ```rust
@@ -223,18 +223,18 @@ fn upsert_many_preserves_inbound_auth_for_existing_profiles() {
     assert_eq!(updated.inbound_auth_password.as_deref(), Some(password.as_str()));
 }
 ```
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib upsert_many_preserves_inbound_auth -- --test-threads=1`
 Expected: FAIL (`ensure_inbound_auth` missing).
-- [ ] **Step 3: Implement credential generation**
+- [x] **Step 3: Implement credential generation**
 
 Add `rand = "0.8"` (or `getrandom = "0.3"` + hex formatting — pick one crate already in `Cargo.lock` if present to avoid new dependency) to `Cargo.toml`. Generate 16 random bytes hex-encoded for `auth_id` and 24 random bytes hex-encoded for `auth_password` (URL-safe hex, no percent-encoding needed). `upsert_many` preserves existing `inbound_auth_id`/`inbound_auth_password` on `ON CONFLICT(id) DO UPDATE` (never touches credential columns) and seeds credentials for newly inserted rows using `ensure_inbound_auth` per inserted profile inside the same transaction; `ensure_inbound_auth` is idempotent and returns existing values first. No credentials in logs or errors.
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- --test-threads=1`
 Expected: PASS.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `git add apps/desktop/src-tauri; git commit -m "feat: generate stable per-profile inbound credentials"`
 
@@ -251,7 +251,7 @@ Expected: PASS.
 - Consumes: `ConfigSnapshot` with new fields `listen_host: String`, `inbound_auth: Option<(String, String)>`, `remote_dns: Option<Vec<String>>`; `build_connection_config_with_catch_all`, `build_connection_config_for`.
 - Produces: `snapshot_for(profile, port, dir, listen_host, remote_dns)` (or an explicit builder that the existing callers pass), desktop inbound at `listen_host:<port>` with `auth` when credentials exist, and `dns`/`dns-out` when `remote_dns` is `Some(non-empty)`. Probe configs remain unchanged.
 
-- [ ] **Step 1: Write failing config tests**
+- [x] **Step 1: Write failing config tests**
 
 In `apps/desktop/src-tauri/src/core/config.rs` tests add:
 ```rust
@@ -271,18 +271,18 @@ fn desktop_config_honors_host_auth_and_remote_dns() {
     assert!(config["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "dns-out" && o["protocol"] == "dns"));
 }
 ```
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib desktop_config_honors_host_auth_and_remote_dns -- --test-threads=1`
 Expected: FAIL (new snapshot signature / fields missing).
-- [ ] **Step 3: Implement snapshot + config changes**
+- [x] **Step 3: Implement snapshot + config changes**
 
 Extend `ConfigSnapshot` with `listen_host`, `inbound_auth`, `remote_dns`; extend `snapshot_for` accordingly and update all test/construction sites (tests in `core/config.rs`, `commands/connection.rs`, `commands/probe.rs`, `commands/platform.rs`). In `desktop_inbound` (or equivalent) set `listen` from `snapshot.listen_host`, `listen` default `"127.0.0.1"` for probes, inject `"auth": {"username", "password"}` only when `snapshot.inbound_auth.is_some()`. When `snapshot.remote_dns` is `Some(servers)` with non-empty servers, add `"dns": {"servers": [...], "tag": "dns_out"}` and prepend routing rule `{"type":"field","inboundTag":["dns_out"],"outboundTag":"dns-out"}` plus `{"tag":"dns-out","protocol":"dns"}` outbound; also prepend `hosts` entries mapping each DoH server's host to its literal IP when the host is an IP literal (avoid resolution loops). Never add `dns` when `None` (existing desktop/no-DNS test stays green). Android config path unchanged (uses physical DNS upstreams).
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- --test-threads=1`
 Expected: PASS.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `git add apps/desktop/src-tauri; git commit -m "feat: apply listen host, inbound auth and remote DNS in xray config"`
 
@@ -301,7 +301,7 @@ Expected: PASS.
 - Consumes: `ProxyBackend::apply(port, exclusions)` and `proxy_string(port)`.
 - Produces: `ProxyBackend::apply(&self, proxy_url: &str, exclusions: &[String]) -> Result<()>`; helper `proxy_url(host: &str, port: u16, auth: Option<(&str, &str)>) -> String` always emits loopback `127.0.0.1` for OS proxy when host is `0.0.0.0`, and embeds `user:pass@` when auth exists. `PreviousProxy` serialization shape unchanged (no credentials persisted).
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 In `apps/desktop/src-tauri/src/platform/proxy.rs` tests:
 ```rust
@@ -312,18 +312,18 @@ fn proxy_url_embeds_auth_and_uses_loopback_for_wildcard() {
     assert_eq!(proxy_url("0.0.0.0", 10808, Some(("u", "p"))), "u:p@127.0.0.1:10808");
 }
 ```
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib proxy_url_embeds_auth -- --test-threads=1`
 Expected: FAIL (`proxy_url` missing).
-- [ ] **Step 3: Implement backend signature + URL builder**
+- [x] **Step 3: Implement backend signature + URL builder**
 
 Replace `proxy_string(port)` with `proxy_url(host, port, auth)`; keep `proxy_string` only if needed for tests. Change `ProxyBackend::apply` to take the formatted server string (`&str`) instead of `u16`, update `WindowsProxy`, `LinuxProxy`, `InMemoryProxy`, `commands/connection.rs` call sites and all tests. `proxy_url` maps `0.0.0.0` to `127.0.0.1` for OS proxy, keeps `127.0.0.1` otherwise, and prepends `{id}:{password}@` when auth is supplied. Update `All` proxy registry/bypass logic to pass the new URL verbatim; no credentials in `proxy_previous.json`.
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- --test-threads=1`
 Expected: PASS.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `git add apps/desktop/src-tauri; git commit -m "feat: propagate proxy auth and safe loopback host to system proxy"`
 
@@ -339,21 +339,21 @@ Expected: PASS.
 - Consumes: `Settings.remote_dns_enabled`, `Settings.remote_dns_servers`, `Settings.connection_host`, `Profile.inbound_auth_id/password`, `snapshot_for`, `ProxyBackend::apply`.
 - Produces: `connect_impl` builds desktop snapshot with those values and applies OS proxy with auth; `remote_dns_config_routes_doh_hosts_direct_and_dns_queries_to_dns_out` test.
 
-- [ ] **Step 1: Write failing integration test**
+- [x] **Step 1: Write failing integration test**
 
 In `apps/desktop/src-tauri/src/commands/connection.rs` tests add a test using the desktop harness (or directly calling `connect_impl` with `InMemoryProxy` and a seeded settings row) asserting the written config at `xray-p-1-10808.json` contains `dns.servers` equal to the four defaults, `dns_out` routing, `dns-out` outbound, `hosts` mapping the DoH hostnames to `127.0.0.1`-free direct resolution, and that `runtime.proxy.state()` (if manual) contains the auth-prefixed loopback proxy. Also assert `connect_impl` with `remote_dns_enabled = false` produces no `dns` key.
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib remote_dns_config -- --test-threads=1`
 Expected: FAIL (settings not wired into connect_impl).
-- [ ] **Step 3: Wire connection settings into connect_impl**
+- [x] **Step 3: Wire connection settings into connect_impl**
 
 In `connect_impl`, read `settings.connection_host`, `settings.remote_dns_enabled`, `settings.remote_dns_servers`; call `profile_repo::ensure_inbound_auth` for the selected profile under the connection permit (before building snapshot); construct `snapshot_for(&profile, port, &config_dir, host, remote_dns_servers_if_enabled, auth)`; pass `proxy_url(host, port, auth)` to `runtime.proxy.apply(...)` (loopback for OS proxy when host is wildcard). In `connect_impl_android`, pass `listen_host = "127.0.0.1"`, `remote_dns = None`, `inbound_auth = None` (TUN owns DNS/routing). Ensure `probes` still use `127.0.0.1` and no auth.
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- --test-threads=1`
 Expected: PASS.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `git add apps/desktop/src-tauri; git commit -m "feat: wire connection host, remote DNS and auth into connect"`
 
@@ -369,21 +369,21 @@ Expected: PASS.
 - Consumes: `settings_update`, `connect_impl`, `disconnect_impl`, `connection_permit`.
 - Produces: `settings_update` applies the new connection-affecting settings to the live desktop core by taking the connection permit and calling `connect_impl` for the current `profile_id` when connected; no other setting triggers a reconnect.
 
-- [ ] **Step 1: Write failing test**
+- [x] **Step 1: Write failing test**
 
 In `apps/desktop/src-tauri/src/commands/settings.rs` tests, add a test with a desktop `AppState` (InMemoryProxy + TestLauncher) where a live connection exists with `connection_host = "127.0.0.1"` and `remote_dns_enabled = false`; call `settings_update` with `{ connection_host: Some("0.0.0.0") }` and assert the newly written config has `"listen": "0.0.0.0"` and a single live child; repeat for `remote_dns_enabled: Some(true)` and assert `dns` appears. Also assert updating `ping_url` does not restart the core.
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib settings_update_reconnects_live_desktop_core -- --test-threads=1`
 Expected: FAIL.
-- [ ] **Step 3: Implement reconnect trigger**
+- [x] **Step 3: Implement reconnect trigger**
 
 In `settings_update`, capture `before` settings and `runtime.connection` under locks; after writing settings, if `!state.inner.android` and status is `Connected` or `Connecting`, and any of `connection_host`, `remote_dns_enabled`, `remote_dns_servers` changed, take `state.connection_permit()` and call `connect_impl(&state, current_profile_id)` (which swaps the core in place, preserving desired-on and system proxy ownership). On `mutation_busy` from the permit, leave the setting saved and emit a safe `InvalidInput`/`MutationBusy`? **Decision:** return the existing `CommandError::MutationBusy` so UI shows "Could not save settings" and the user retries after the connection operation; do not roll back the DB write. On `connect_impl` error, restore the old setting values in one transaction before returning the error so UI and config stay consistent.
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run: `$env:TAURI_CONFIG='{"bundle":{"externalBin":[],"resources":[]}}'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- --test-threads=1`
 Expected: PASS.
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 `git add apps/desktop/src-tauri; git commit -m "feat: apply connection-affecting settings to live core"`
 
@@ -400,10 +400,10 @@ Expected: PASS.
 - Consumes: implemented behaviour from Tasks 1–7.
 - Produces: updated `AGENTS.md` status/contracts/limitations, manual checklist items for LAN host, DoH remote DNS and inbound auth, spec status `implemented`.
 
-- [ ] **Step 1: Update docs**
+- [x] **Step 1: Update docs**
 
 Add a status paragraph to `AGENTS.md` summarizing `connectionHost`, `remoteDnsEnabled`/`remoteDnsServers`, per-profile inbound auth, v13 migration, and the safe-proxy-loopback rule. Add manual checks to `docs/e2e-checklist.md`: connect with `0.0.0.0` + LAN client using auth URL; toggle Remote DNS and verify DNS leak tests show DoH; subscription refetch preserves auth. Append an implementation note to the spec marking it implemented and linking the plan.
-- [ ] **Step 2: Full verification**
+- [x] **Step 2: Full verification**
 
 Run:
 ```powershell
@@ -412,6 +412,6 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- --test-thr
 pnpm test
 ```
 Expected: both PASS; `packages/contracts/src/errors.test.ts` drift test PASS.
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 `git add AGENTS.md docs/e2e-checklist.md docs/backlog/2026-12-29-connection-host-remote-dns-ready-spec.md; git commit -m "docs: record connection host, remote DNS and auth pass"`

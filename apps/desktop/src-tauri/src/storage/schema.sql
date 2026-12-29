@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS settings (
     system_proxy_enabled INTEGER NOT NULL DEFAULT 1,
     connection_host TEXT NOT NULL DEFAULT '127.0.0.1',
     remote_dns_enabled INTEGER NOT NULL DEFAULT 0,
-    remote_dns_servers TEXT NOT NULL DEFAULT '[]'
+    remote_dns_servers TEXT NOT NULL DEFAULT '["https://doh.pub/dns-query","https://dns.alidns.com/dns-query","https://cloudflare-dns.com/dns-query","https://dns.google/dns-query"]'
 );
 
 INSERT OR IGNORE INTO settings (id) VALUES (1);

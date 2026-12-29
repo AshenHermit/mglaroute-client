@@ -9,8 +9,9 @@ use super::{AppState, CommandError, ConnectionStatePayload, ConnectionStatus};
 use crate::core::config::{
     build_connection_config_for, build_connection_config_with_catch_all, ConnectionPlatform,
 };
-use crate::core::snapshot::snapshot_for;
+use crate::core::snapshot::{snapshot_for, snapshot_for_connection};
 use crate::core::supervisor::wait_for_port;
+use crate::platform::proxy::proxy_url;
 use crate::platform::vpn::map_vpn_error;
 use crate::platform::vpn::mobile::VPN_PLUGIN_PACKAGE;
 use crate::storage::models::Profile;
@@ -368,7 +369,26 @@ pub(crate) async fn connect_impl(
         emit_connection(&runtime.connection);
     }
 
-    let snapshot = snapshot_for(&profile, port, &state.inner.config_dir);
+    // Ensure per-profile inbound credentials exist, then build one immutable
+    // snapshot carrying listen host, auth and optional remote DNS.
+    let inbound_auth = {
+        let conn = state.inner.conn.lock().await;
+        profile_repo::ensure_inbound_auth(&conn, &profile.id).map_err(|_| CommandError::Core)?
+    };
+    let listen_host = settings.connection_host.clone();
+    let remote_dns = if settings.remote_dns_enabled {
+        Some(settings.remote_dns_servers.clone())
+    } else {
+        None
+    };
+    let snapshot = snapshot_for_connection(
+        &profile,
+        port,
+        &state.inner.config_dir,
+        &listen_host,
+        Some(inbound_auth.clone()),
+        remote_dns,
+    );
     let config = build_connection_config_with_catch_all(
         &snapshot,
         &exclusions,
@@ -450,7 +470,10 @@ pub(crate) async fn connect_impl(
         // is unchanged across a switch with the same port/exclusions.
         let applied = {
             let runtime = state.inner.runtime.lock().await;
-            runtime.proxy.apply(port, &exclusions)
+            runtime.proxy.apply(
+                &proxy_url(&listen_host, port, Some((&inbound_auth.0, &inbound_auth.1))),
+                &exclusions,
+            )
         };
         if applied.is_err() {
             stop_child(&mut child);
