@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, TcpListener};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -12,15 +13,15 @@ use futures::stream::{self, StreamExt};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 use crate::core::config::build_probe_config_with_asset_dir;
 use crate::core::job::JobHandle;
 use crate::core::snapshot::ConfigSnapshot;
-use crate::core::supervisor::{spawn_with_dir, wait_for_port};
+use crate::core::supervisor::{spawn_with_dir, wait_for_port, ChildGuard};
 use crate::probe::service_urls::resolve_service_urls;
 use crate::probe::temp::ProbeTempFiles;
-use crate::probe::delay::{measure_delay_samples, median_latency};
+use crate::probe::delay::{median_latency, ping_once};
 use crate::probe::check_service_profile;
 use crate::service_profiles::decode_test_urls;
 use crate::storage::models::{Profile, ServiceProfile, Settings};
@@ -32,11 +33,15 @@ pub const XRAY_STARTUP_TIMEOUT_MS: u64 = 2000;
 /// Infrastructure retry count for a failed core startup (port timeout, spawn
 /// error). Network-level results are never retried.
 const PROBE_CORE_RETRIES: usize = 2;
-/// Delay between startup retries so the OS can reclaim the failed port.
+/// Delay between startup retries.
 const PROBE_RETRY_DELAY_MS: u64 = 200;
+/// Gap between the two status-only ping GETs.
+const PROBE_PING_GAP_MS: u64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
+    #[error("probe cancelled")]
+    Cancelled,
     #[error("storage failure: {0}")]
     Storage(#[from] rusqlite::Error),
     #[error("config failure: {0}")]
@@ -139,18 +144,54 @@ pub struct ProbeContext<'a> {
     pub asset_dir: Option<&'a std::path::Path>,
 }
 
-pub type ProbeFutureOne<'a> = Pin<Box<dyn Future<Output = Result<Option<ProbeSample>>> + Send + 'a>>;
+pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-/// Boundary between the cycle and the slow/external work. Production probes
-/// one profile through its own temporary xray core; tests inject a double.
+/// One temporary probe core kept alive across the three staged waves.
+pub trait ProbeSession: Send + Sync {
+    fn proxy_url(&self) -> &str;
+    fn stop(&mut self) -> Result<()>;
+}
+
+/// Boundary between the staged cycle and slow/external work. Production owns
+/// one `CoreSession` per server; tests inject a session-backed double.
 pub trait ProbeTransport: Send + Sync {
-    fn probe_profile<'a>(
+    fn start_session<'a>(
         &'a self,
         profile: &'a Profile,
+        settings: &'a Settings,
+        ctx: ProbeContext<'a>,
+    ) -> StageFuture<'a, Box<dyn ProbeSession>>;
+
+    fn stage1_ping<'a>(
+        &'a self,
+        session: &'a dyn ProbeSession,
+        settings: &'a Settings,
+        ctx: ProbeContext<'a>,
+    ) -> StageFuture<'a, Option<u64>>;
+
+    fn stage2_ping<'a>(
+        &'a self,
+        session: &'a dyn ProbeSession,
+        settings: &'a Settings,
+        ctx: ProbeContext<'a>,
+    ) -> StageFuture<'a, Option<u64>>;
+
+    fn check_services<'a>(
+        &'a self,
+        session: &'a dyn ProbeSession,
         services: &'a [ServiceProfile],
         settings: &'a Settings,
         ctx: ProbeContext<'a>,
-    ) -> ProbeFutureOne<'a>;
+    ) -> StageFuture<'a, Vec<ProbeServiceResult>>;
+}
+
+/// Terminal state of one profile probe. `status: None` means the future never
+/// started a core (cancelled before its permit was acquired), so no terminal
+/// event or progress is emitted for it.
+struct WaveOutcome {
+    profile_id: String,
+    terminal: Option<ProbeSample>,
+    status: Option<ProbeServerStatus>,
 }
 
 pub trait ProbeProgress: Send + Sync {
@@ -177,12 +218,12 @@ impl ProbeProgress for SilentProgress {
 pub async fn run_probe_cycle(conn: &mut Connection, settings: &Settings) -> Result<ProbeOutcome> {
     run_probe_cycle_with(conn, settings, &XrayProbeTransport, &TauriProgress).await
 }
-
 /// Slow/network phase only. Takes owned inputs so callers can release the
 /// SQLite mutex while xray is running; a stalled probe must never block
-/// unrelated reads such as `settings_get`. Up to `test_concurrency` profiles
-/// are probed in parallel; one bad profile never fails the whole cycle.
-/// Progress counts real samples only — cancelled profiles are excluded.
+/// unrelated reads such as `settings_get`. Each profile runs all three staged
+/// checks on one live core (status-only GETs to `ping_url`, then service
+/// checks), bounded by `test_concurrency` live sessions. Terminal events and
+/// progress fire as each profile settles; cancelled profiles are excluded.
 pub async fn probe_cycle_detached(
     profiles: &[Profile],
     services: &[ServiceProfile],
@@ -204,31 +245,37 @@ pub async fn probe_cycle_detached(
         asset_dir,
     };
     let limit = settings.test_concurrency.clamp(1, 20) as usize;
+    let permits = Arc::new(Semaphore::new(limit));
     let mut samples = Vec::with_capacity(total);
     let mut tested = 0usize;
-
     // Futures are lazy: building them all up front costs nothing and gives
-    // `buffer_unordered` a concrete future type (no higher-ranked closure).
-    let futures: Vec<ProbeFutureOne<'_>> = profiles
+    // `buffer_unordered` a concrete future type. Each future acquires an owned
+    // permit covering all three stages, so live cores stay <= `limit` while
+    // terminal events and progress arrive incrementally instead of waiting for
+    // a whole batch barrier.
+    let futures: Vec<_> = profiles
         .iter()
-        .map(|profile| tracked_probe(profile, services, settings, transport, progress, ctx))
+        .map(|profile| {
+            run_staged_profile(
+                profile,
+                services,
+                settings,
+                transport,
+                progress,
+                ctx,
+                permits.clone(),
+            )
+        })
         .collect();
     let mut ordered = stream::iter(futures).buffer_unordered(limit);
 
     if *cancel.borrow() {
         return Ok(samples);
     }
-    while let Some(result) = ordered.next().await {
-        // Only `JobHandle::create()` can fail at cycle level; per-profile
-        // failures have already become failed samples in `tracked_probe`.
-        if let Some(sample) = result? {
-            samples.push(sample);
-            tested += 1;
-            progress.on_progress(tested, total);
-        }
+    while let Some(outcome) = ordered.next().await {
+        settle_outcome(outcome, progress, &mut samples, &mut tested, total);
         // A stop request becomes effective before the next queued future is
-        // polled, so one click prevents any further temp-core spawns instead of
-        // waiting for the current concurrency window to finish.
+        // polled, so one click prevents further temp-core spawns.
         if *cancel.borrow() {
             break;
         }
@@ -238,22 +285,61 @@ pub async fn probe_cycle_detached(
     Ok(samples)
 }
 
-/// Retry a transport call on infrastructure errors (core startup failures such
-/// as port timeout or spawn error). Network-level results — including a failed
-/// ping or unreachable service — are never retried. Cancellation is checked
-/// between attempts so a stop request prevents further spawns.
-async fn probe_with_retry(
+/// Emit one terminal event and record the sample.
+fn settle_outcome(
+    outcome: WaveOutcome,
+    progress: &dyn ProbeProgress,
+    samples: &mut Vec<ProbeSample>,
+    tested: &mut usize,
+    total: usize,
+) {
+    let WaveOutcome {
+        profile_id,
+        terminal,
+        status,
+    } = outcome;
+    if let Some(status) = status {
+        let sample = terminal.clone();
+        progress.on_server(&ProbeServerEvent {
+            profile_id: profile_id.clone(),
+            status,
+            latency_ms: sample.as_ref().and_then(|sample| sample.latency_ms),
+            service_results: sample
+                .as_ref()
+                .map(|sample| sample.service_results.clone())
+                .unwrap_or_default(),
+            ..Default::default()
+        });
+        *tested += 1;
+        progress.on_progress(*tested, total);
+    }
+    if let Some(sample) = terminal {
+        samples.push(sample);
+    }
+}
+
+async fn start_session_with_retry(
     transport: &dyn ProbeTransport,
     profile: &Profile,
-    services: &[ServiceProfile],
     settings: &Settings,
     ctx: ProbeContext<'_>,
-) -> Result<Option<ProbeSample>> {
-    let mut attempt = 0usize;
+) -> Result<Option<Box<dyn ProbeSession>>> {
+    let mut attempt = 0;
     loop {
-        match transport.probe_profile(profile, services, settings, ctx).await {
-            Ok(result) => return Ok(result),
-            Err(error) => {
+        let mut cancel = (*ctx.cancel).clone();
+        if *cancel.borrow() {
+            return Ok(None);
+        }
+        let result = cancelable_stage(
+            Box::pin(transport.start_session(profile, settings, ctx)),
+            cancel.clone(),
+        )
+        .await;
+        match result {
+            None => return Ok(None),
+            Some(Ok(session)) => return Ok(Some(session)),
+            Some(Err(ProbeError::Cancelled)) => return Ok(None),
+            Some(Err(error)) => {
                 attempt += 1;
                 if attempt > PROBE_CORE_RETRIES || *ctx.cancel.borrow() {
                     return Err(error);
@@ -265,58 +351,240 @@ async fn probe_with_retry(
     }
 }
 
-/// Wrap one profile probe with its `testing` and terminal events. Emitting
-/// `testing` here (rather than at schedule time) keeps the per-profile order
-/// correct even when the concurrency limit delays a future's first poll.
-fn tracked_probe<'a>(
+#[allow(clippy::too_many_arguments)]
+async fn run_staged_profile<'a>(
     profile: &'a Profile,
     services: &'a [ServiceProfile],
     settings: &'a Settings,
     transport: &'a dyn ProbeTransport,
     progress: &'a dyn ProbeProgress,
     ctx: ProbeContext<'a>,
-) -> ProbeFutureOne<'a> {
+    permits: Arc<Semaphore>,
+) -> WaveOutcome {
     let profile_id = profile.id.clone();
-    Box::pin(async move {
-        progress.on_server(&ProbeServerEvent {
-            profile_id: profile_id.clone(),
-            status: ProbeServerStatus::Testing,
-            latency_ms: None,
-            service_results: Vec::new(),
-            ..Default::default()
-        });
-        // Exactly one terminal event per started profile. A cancelled future
-        // gets `cancelled`; infrastructure errors are retried by
-        // `probe_with_retry` first. A final error becomes a failed sample so a
-        // single bad core never aborts the cycle or discards prior samples.
-        let (sample, status) = match probe_with_retry(
-            transport, profile, services, settings, ctx,
-        )
-        .await
-        {
-            Ok(Some(sample)) => {
-                let status = if sample.latency_ms.is_some() {
-                    ProbeServerStatus::Done
+    let mut cancel = (*ctx.cancel).clone();
+    if *cancel.borrow() {
+        return WaveOutcome {
+            profile_id,
+            terminal: None,
+            status: None,
+        };
+    }
+    let permit = match permits.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return WaveOutcome {
+                profile_id,
+                terminal: None,
+                status: None,
+            }
+        }
+    };
+    if *cancel.borrow() {
+        return WaveOutcome {
+            profile_id,
+            terminal: None,
+            status: None,
+        };
+    }
+
+    progress.on_server(&ProbeServerEvent {
+        profile_id: profile_id.clone(),
+        status: ProbeServerStatus::Testing,
+        latency_ms: None,
+        service_results: Vec::new(),
+        ..Default::default()
+    });
+    let mut session = match start_session_with_retry(transport, profile, settings, ctx).await {
+        Ok(Some(session)) => session,
+        Ok(None) => {
+            return WaveOutcome {
+                profile_id,
+                terminal: None,
+                status: Some(ProbeServerStatus::Cancelled),
+            }
+        }
+        Err(_) => {
+            return WaveOutcome {
+                profile_id,
+                terminal: Some(failed_sample(profile, services)),
+                status: Some(ProbeServerStatus::Failed),
+            }
+        }
+    };
+    let mut ping_samples: Vec<u64> = Vec::new();
+
+    // Stage 1: status-only GET to the ping URL.
+    let ping = cancelable_stage(
+        Box::pin(transport.stage1_ping(session.as_ref(), settings, ctx)),
+        cancel.clone(),
+    )
+    .await;
+    match ping {
+        Some(Ok(Some(ms))) => ping_samples.push(ms),
+        Some(Ok(None)) | None => {
+            let _ = session.stop();
+            let cancelled = ping.is_none();
+            return WaveOutcome {
+                profile_id,
+                terminal: if cancelled {
+                    None
+                } else {
+                    Some(not_tested_sample(profile, services, None))
+                },
+                status: Some(if cancelled {
+                    ProbeServerStatus::Cancelled
                 } else {
                     ProbeServerStatus::Failed
-                };
-                (Some(sample), status)
-            }
-            Ok(None) => (None, ProbeServerStatus::Cancelled),
-            Err(_) => (Some(failed_sample(profile, services)), ProbeServerStatus::Failed),
-        };
-        progress.on_server(&ProbeServerEvent {
+                }),
+            };
+        }
+        Some(Err(_)) => {
+            let _ = session.stop();
+            return WaveOutcome {
+                profile_id,
+                terminal: Some(failed_sample(profile, services)),
+                status: Some(ProbeServerStatus::Failed),
+            };
+        }
+    }
+
+    // Stage 2: one more status-only GET, ~100 ms after stage 1.
+    if *cancel.borrow() {
+        let _ = session.stop();
+        return WaveOutcome {
             profile_id,
-            status,
-            latency_ms: sample.as_ref().and_then(|sample| sample.latency_ms),
-            service_results: sample
-                .as_ref()
-                .map(|sample| sample.service_results.clone())
-                .unwrap_or_default(),
-            ..Default::default()
-        });
-        Ok(sample)
-    })
+            terminal: None,
+            status: Some(ProbeServerStatus::Cancelled),
+        };
+    }
+    tokio::select! {
+        _ = cancel.changed() => {
+            if *cancel.borrow() {
+                let _ = session.stop();
+                return WaveOutcome {
+                    profile_id,
+                    terminal: None,
+                    status: Some(ProbeServerStatus::Cancelled),
+                };
+            }
+        }
+        _ = tokio::time::sleep(Duration::from_millis(PROBE_PING_GAP_MS)) => {}
+    }
+    let ping = cancelable_stage(
+        Box::pin(transport.stage2_ping(session.as_ref(), settings, ctx)),
+        cancel.clone(),
+    )
+    .await;
+    match ping {
+        Some(Ok(Some(ms))) => ping_samples.push(ms),
+        Some(Ok(None)) | None => {
+            let _ = session.stop();
+            let cancelled = ping.is_none();
+            return WaveOutcome {
+                profile_id,
+                terminal: if cancelled {
+                    None
+                } else {
+                    Some(not_tested_sample(profile, services, ping_samples.first().copied()))
+                },
+                status: Some(if cancelled {
+                    ProbeServerStatus::Cancelled
+                } else {
+                    ProbeServerStatus::Failed
+                }),
+            };
+        }
+        Some(Err(_)) => {
+            let _ = session.stop();
+            return WaveOutcome {
+                profile_id,
+                terminal: Some(failed_sample(profile, services)),
+                status: Some(ProbeServerStatus::Failed),
+            };
+        }
+    }
+
+    // Stage 3: deep-probe service checks on the same live core.
+    let stage = cancelable_stage(
+        Box::pin(transport.check_services(session.as_ref(), services, settings, ctx)),
+        cancel.clone(),
+    )
+    .await;
+    let _ = session.stop();
+    drop(permit);
+    match stage {
+        Some(Ok(service_results)) => {
+            let latency_ms = median_probe_latency(&ping_samples, &service_results);
+            let status = if latency_ms.is_some() {
+                ProbeServerStatus::Done
+            } else {
+                ProbeServerStatus::Failed
+            };
+            WaveOutcome {
+                profile_id: profile_id.clone(),
+                terminal: Some(ProbeSample {
+                    profile_id,
+                    latency_ms,
+                    service_results,
+                }),
+                status: Some(status),
+            }
+        }
+        Some(Err(_)) => WaveOutcome {
+            profile_id,
+            terminal: Some(failed_sample(profile, services)),
+            status: Some(ProbeServerStatus::Failed),
+        },
+        None => WaveOutcome {
+            profile_id,
+            terminal: None,
+            status: Some(ProbeServerStatus::Cancelled),
+        },
+    }
+}
+
+/// Observe cancellation while an individual stage is in flight. A `None`
+/// result means the stop flag flipped before the stage completed.
+async fn cancelable_stage<'a, T>(
+    stage: StageFuture<'a, T>,
+    mut cancel: watch::Receiver<bool>,
+) -> Option<Result<T>> {
+    let mut stage = Box::pin(stage);
+    loop {
+        tokio::select! {
+            changed = cancel.changed() => {
+                if changed.is_err() {
+                    return Some(stage.await);
+                }
+                if *cancel.borrow() {
+                    return None;
+                }
+            }
+            result = &mut stage => return Some(result),
+        }
+    }
+}
+
+fn not_tested_sample(
+    profile: &Profile,
+    services: &[ServiceProfile],
+    latency_ms: Option<u64>,
+) -> ProbeSample {
+    ProbeSample {
+        profile_id: profile.id.clone(),
+        latency_ms,
+        service_results: services
+            .iter()
+            .map(|service| ProbeServiceResult {
+                service_profile_id: service.id.clone(),
+                reachable: false,
+                latency_ms: None,
+                failure_code: Some("not_tested".to_string()),
+                message: Some("No saved result for this service".to_string()),
+            })
+            .collect(),
+    }
 }
 
 /// Persistence options. A stopped cycle writes partial samples but skips the
@@ -346,6 +614,11 @@ pub fn persist_probe_samples(
                 checked_at,
             )?;
             for result in &sample.service_results {
+                // `not_tested` is a UI synthesis for skipped stages, not a
+                // measurement: never overwrite previously saved service details.
+                if result.failure_code.as_deref() == Some("not_tested") {
+                    continue;
+                }
                 profile_repo::upsert_service_result(
                     conn,
                     &sample.profile_id,
@@ -461,49 +734,6 @@ fn median_probe_latency(
     median_latency(&samples)
 }
 
-/// Real transport: one temporary xray core and one loopback port per profile,
-/// explicit proxy for every HTTP request. The core is stopped and both
-/// sidecars removed on every exit path.
-pub struct XrayProbeTransport;
-
-impl ProbeTransport for XrayProbeTransport {
-    fn probe_profile<'a>(
-        &'a self,
-        profile: &'a Profile,
-        services: &'a [ServiceProfile],
-        settings: &'a Settings,
-        ctx: ProbeContext<'a>,
-    ) -> ProbeFutureOne<'a> {
-        Box::pin(async move { probe_profile_with_core(profile, services, settings, ctx).await })
-    }
-}
-
-/// Emit progress/server/cancel/finished events through Tauri when the handle
-/// was installed. Payloads contain no link, credential, raw or generated config.
-pub struct TauriProgress;
-
-impl ProbeProgress for TauriProgress {
-    fn on_server(&self, event: &ProbeServerEvent) {
-        crate::state::emit("probe-server", event.clone());
-    }
-
-    fn on_progress(&self, tested: usize, total: usize) {
-        crate::state::emit(
-            "probe-progress",
-            json!({ "tested": tested, "total": total }),
-        );
-    }
-
-    fn on_cancelled(&self) {
-        // `probe_cancel` owns this event and emits it exactly once when the
-        // stop is accepted. Keep the trait method but never emit here, so a
-        // future caller cannot resurrect a duplicate `probe-cancelled`.
-    }
-
-    fn on_finished(&self, outcome: &ProbeOutcome) {
-        crate::state::emit("probe-finished", outcome.clone());
-    }
-}
 
 /// Reserve one ephemeral loopback port without logging it. The listener is
 /// returned to the caller and kept bound while the config is prepared, so two
@@ -532,84 +762,47 @@ fn failed_sample(profile: &Profile, services: &[ServiceProfile]) -> ProbeSample 
     }
 }
 
-/// One profile's core work. Infrastructure errors propagate to the retry
-/// wrapper (`probe_with_retry`); only cancellation short-circuits here.
-async fn probe_profile_with_core(
+/// Real transport: one temporary xray core and one loopback port per profile,
+/// explicit proxy for every HTTP request. A `CoreSession` owns the child and
+/// both sidecars until `stop()` or `Drop`.
+pub struct XrayProbeTransport;
+
+struct CoreSession {
+    guard: ChildGuard,
+    files: ProbeTempFiles,
+    proxy_url: String,
+    stopped: bool,
+}
+
+impl ProbeSession for CoreSession {
+    fn proxy_url(&self) -> &str {
+        &self.proxy_url
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.stopped = true;
+        let stopped = self.guard.stop();
+        self.files.cleanup();
+        stopped.map_err(Into::into)
+    }
+}
+
+impl Drop for CoreSession {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+async fn start_core_session(
     profile: &Profile,
-    services: &[ServiceProfile],
-    settings: &Settings,
     ctx: ProbeContext<'_>,
-) -> Result<Option<ProbeSample>> {
+) -> Result<Option<Box<dyn ProbeSession>>> {
     if *ctx.cancel.borrow() {
         return Ok(None);
     }
-    probe_core_once(profile, services, settings, ctx).await
-}
-
-/// HTTP half of one probe: the two delay GETs plus every active service check,
-/// all through `proxy_url`. Cancellation is observed while requests are in
-/// flight — spec §2 requires checking the flag between GETs — so `Stop test`
-/// never waits out `test_timeout_ms` per core. Returns `None` on cancel; the
-/// caller still stops the core and removes both sidecars.
-async fn probe_http_phase(
-    profile: &Profile,
-    services: &[ServiceProfile],
-    settings: &Settings,
-    proxy_url: &str,
-    mut cancel: watch::Receiver<bool>,
-) -> Option<ProbeSample> {
-    if *cancel.borrow() {
-        return None;
-    }
-    let timeout = Duration::from_millis(settings.test_timeout_ms.max(1) as u64);
-    let http = async {
-        let ping_samples = measure_delay_samples(proxy_url, &settings.ping_url, timeout).await;
-        let mut service_results = Vec::with_capacity(services.len());
-        for service in services {
-            // Malformed stored JSON yields no URLs; the check then fails the
-            // service without exposing its contents.
-            let entries = decode_test_urls(&service.test_urls);
-            let resolved = resolve_service_urls(&entries, settings);
-            let outcome = check_service_profile(&resolved, proxy_url, timeout).await;
-            service_results.push(ProbeServiceResult {
-                service_profile_id: service.id.clone(),
-                reachable: outcome.reachable,
-                latency_ms: outcome.latency_ms,
-                failure_code: outcome.failure_code.map(str::to_string),
-                message: outcome.message.map(str::to_string),
-            });
-        }
-        let latency_ms = median_probe_latency(&ping_samples, &service_results);
-        ProbeSample {
-            profile_id: profile.id.clone(),
-            latency_ms,
-            service_results,
-        }
-    };
-
-    let mut http = Box::pin(http);
-    loop {
-        tokio::select! {
-            changed = cancel.changed() => {
-                if changed.is_err() {
-                    // Sender gone: no further stop can arrive, finish HTTP.
-                    return Some(http.await);
-                }
-                if *cancel.borrow() {
-                    return None;
-                }
-            }
-            sample = &mut http => return Some(sample),
-        }
-    }
-}
-
-async fn probe_core_once(
-    profile: &Profile,
-    services: &[ServiceProfile],
-    settings: &Settings,
-    ctx: ProbeContext<'_>,
-) -> Result<Option<ProbeSample>> {
     let (listener, port) = reserve_port()?;
     let asset_dir = ctx.asset_dir.or(ctx.binaries_dir);
     let config = build_probe_config_with_asset_dir(profile, port, asset_dir)?;
@@ -644,33 +837,148 @@ async fn probe_core_once(
         }
     };
 
-    // One cleanup scope for every exit path: stop the core, then remove both
-    // sidecars (`.json` config and decimal-PID `.pid`).
-    let probed: Result<Option<ProbeSample>> = async {
+    let startup: Result<()> = async {
         files.write_pid(guard.id())?;
         wait_for_port(port, Duration::from_millis(XRAY_STARTUP_TIMEOUT_MS))?;
-        if *ctx.cancel.borrow() {
-            return Ok(None);
-        }
-        let proxy_url = format!("http://127.0.0.1:{port}");
-        // A fresh receiver is registered with `changed()` inside the helper so
-        // a stop landing at any point of the HTTP phase is observed immediately.
-        Ok(probe_http_phase(
-            profile,
-            services,
-            settings,
-            &proxy_url,
-            (*ctx.cancel).clone(),
-        )
-        .await)
+        Ok(())
     }
     .await;
+    if let Err(error) = startup {
+        let _ = guard.stop();
+        files.cleanup();
+        return Err(error);
+    }
+    if *ctx.cancel.borrow() {
+        let _ = guard.stop();
+        files.cleanup();
+        return Ok(None);
+    }
+    Ok(Some(Box::new(CoreSession {
+        guard,
+        files,
+        proxy_url: format!("http://127.0.0.1:{port}"),
+        stopped: false,
+    })))
+}
 
-    let stopped = guard.stop();
-    files.cleanup();
-    let sample = probed?;
-    stopped?;
-    Ok(sample)
+fn request_timeout(settings: &Settings) -> Duration {
+    Duration::from_millis(settings.test_timeout_ms.max(1) as u64)
+}
+
+impl ProbeTransport for XrayProbeTransport {
+    fn start_session<'a>(
+        &'a self,
+        profile: &'a Profile,
+        _settings: &'a Settings,
+        ctx: ProbeContext<'a>,
+    ) -> StageFuture<'a, Box<dyn ProbeSession>> {
+        Box::pin(async move {
+            match start_core_session(profile, ctx).await? {
+                Some(session) => Ok(session),
+                None => Err(ProbeError::Cancelled),
+            }
+        })
+    }
+
+    fn stage1_ping<'a>(
+        &'a self,
+        session: &'a dyn ProbeSession,
+        settings: &'a Settings,
+        ctx: ProbeContext<'a>,
+    ) -> StageFuture<'a, Option<u64>> {
+        Box::pin(async move {
+            if *ctx.cancel.borrow() {
+                return Ok(None);
+            }
+            let outcome = ping_once(
+                session.proxy_url(),
+                &settings.ping_url,
+                request_timeout(settings),
+            )
+            .await;
+            Ok(if outcome.ok { outcome.elapsed_ms } else { None })
+        })
+    }
+
+    fn stage2_ping<'a>(
+        &'a self,
+        session: &'a dyn ProbeSession,
+        settings: &'a Settings,
+        ctx: ProbeContext<'a>,
+    ) -> StageFuture<'a, Option<u64>> {
+        Box::pin(async move {
+            if *ctx.cancel.borrow() {
+                return Ok(None);
+            }
+            let outcome = ping_once(
+                session.proxy_url(),
+                &settings.ping_url,
+                request_timeout(settings),
+            )
+            .await;
+            Ok(if outcome.ok { outcome.elapsed_ms } else { None })
+        })
+    }
+
+    fn check_services<'a>(
+        &'a self,
+        session: &'a dyn ProbeSession,
+        services: &'a [ServiceProfile],
+        settings: &'a Settings,
+        ctx: ProbeContext<'a>,
+    ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+        Box::pin(async move {
+            if *ctx.cancel.borrow() {
+                return Ok(Vec::new());
+            }
+            let timeout = request_timeout(settings);
+            let checks = services.iter().map(|service| async move {
+                // Malformed stored JSON yields no URLs; the check then fails
+                // the service without exposing its contents.
+                let entries = decode_test_urls(&service.test_urls);
+                let resolved = resolve_service_urls(&entries, settings);
+                let outcome =
+                    check_service_profile(&resolved, session.proxy_url(), timeout).await;
+                ProbeServiceResult {
+                    service_profile_id: service.id.clone(),
+                    reachable: outcome.reachable,
+                    latency_ms: outcome.latency_ms,
+                    failure_code: outcome.failure_code.map(str::to_string),
+                    message: outcome.message.map(str::to_string),
+                }
+            });
+            // Checks run concurrently so N stalled service profiles fail at ~T,
+            // not N * T; each URL is still bounded by one `timeout` budget.
+            Ok(futures::future::join_all(checks).await)
+        })
+    }
+}
+
+/// Emit progress/server/cancel/finished events through Tauri when the handle
+/// was installed. Payloads contain no link, credential, raw or generated config.
+pub struct TauriProgress;
+
+impl ProbeProgress for TauriProgress {
+    fn on_server(&self, event: &ProbeServerEvent) {
+        crate::state::emit("probe-server", event.clone());
+    }
+
+    fn on_progress(&self, tested: usize, total: usize) {
+        crate::state::emit(
+            "probe-progress",
+            json!({ "tested": tested, "total": total }),
+        );
+    }
+
+    fn on_cancelled(&self) {
+        // `probe_cancel` owns this event and emits it exactly once when the
+        // stop is accepted. Keep the trait method but never emit here, so a
+        // future caller cannot resurrect a duplicate `probe-cancelled`.
+    }
+
+    fn on_finished(&self, outcome: &ProbeOutcome) {
+        crate::state::emit("probe-finished", outcome.clone());
+    }
 }
 
 #[cfg(test)]
@@ -688,54 +996,197 @@ mod tests {
     use crate::storage::models::Subscription;
     use crate::storage::repos::{profile_repo, service_profile_repo, subscription_repo};
 
+    /// Session-backed double with deterministic per-stage ping values.
+    struct FakeSession {
+        proxy_url: String,
+        stops: Mutex<Vec<()>>,
+    }
+
+    impl ProbeSession for FakeSession {
+        fn proxy_url(&self) -> &str {
+            &self.proxy_url
+        }
+        fn stop(&mut self) -> Result<()> {
+            self.stops.lock().expect("lock stops").push(());
+            Ok(())
+        }
+    }
+
     struct FakeTransport {
         delays: Mutex<VecDeque<Option<u64>>>,
+        stage1: Mutex<VecDeque<Option<u64>>>,
+        stage2: Mutex<VecDeque<Option<u64>>>,
+        fail_stage1: bool,
+        fail_stage2: bool,
+        fail_services: bool,
+        fail_start: bool,
+        services_reachable: bool,
+        sessions_started: AtomicUsize,
+        sessions_stopped: AtomicUsize,
+        stage1_calls: AtomicUsize,
+        stage2_calls: AtomicUsize,
+        stage3_calls: AtomicUsize,
+    }
+
+    impl Default for FakeTransport {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl FakeTransport {
+        fn new() -> Self {
+            Self {
+                delays: Mutex::new(VecDeque::new()),
+                stage1: Mutex::new(VecDeque::new()),
+                stage2: Mutex::new(VecDeque::new()),
+                fail_stage1: false,
+                fail_stage2: false,
+                fail_services: false,
+                fail_start: false,
+                services_reachable: true,
+                sessions_started: AtomicUsize::new(0),
+                sessions_stopped: AtomicUsize::new(0),
+                stage1_calls: AtomicUsize::new(0),
+                stage2_calls: AtomicUsize::new(0),
+                stage3_calls: AtomicUsize::new(0),
+            }
+        }
     }
 
     impl ProbeTransport for FakeTransport {
-        fn probe_profile<'a>(
+        fn start_session<'a>(
             &'a self,
             profile: &'a Profile,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Box<dyn ProbeSession>> {
+            self.sessions_started.fetch_add(1, Ordering::SeqCst);
+            let _ = profile;
+            Box::pin(async move {
+                if self.fail_start {
+                    return Err(ProbeError::Io(std::io::Error::other("core failed")));
+                }
+                Ok(Box::new(FakeSession {
+                    proxy_url: format!("http://127.0.0.1:{}", 10000 + profile.id.len()),
+                    stops: Mutex::new(Vec::new()),
+                }) as Box<dyn ProbeSession>)
+            })
+        }
+
+        fn stage1_ping<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            self.stage1_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if self.fail_stage1 {
+                    return Err(ProbeError::Io(std::io::Error::other("stage1 failed")));
+                }
+                Ok(self
+                    .stage1
+                    .lock()
+                    .expect("lock stage1")
+                    .pop_front()
+                    .flatten()
+                    .or_else(|| self.delays.lock().expect("lock delays").pop_front().flatten()))
+            })
+        }
+
+        fn stage2_ping<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            self.stage2_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if self.fail_stage2 {
+                    return Err(ProbeError::Io(std::io::Error::other("stage2 failed")));
+                }
+                Ok(self.stage2.lock().expect("lock stage2").pop_front().flatten())
+            })
+        }
+
+        fn check_services<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
             services: &'a [ServiceProfile],
             _settings: &'a Settings,
             _ctx: ProbeContext<'a>,
-        ) -> ProbeFutureOne<'a> {
+        ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+            self.stage3_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                let latency_ms = self
-                    .delays
-                    .lock()
-                    .expect("lock delays")
-                    .pop_front()
-                    .flatten();
-                Ok(Some(ProbeSample {
-                    profile_id: profile.id.clone(),
-                    latency_ms,
-                    service_results: services
-                        .iter()
-                        .map(|service| ProbeServiceResult {
-                            service_profile_id: service.id.clone(),
-                            reachable: true,
-                            latency_ms: Some(10),
-                            failure_code: None,
-                            message: None,
-                        })
-                        .collect(),
-                }))
+                if self.fail_services {
+                    return Err(ProbeError::Io(std::io::Error::other("services failed")));
+                }
+                Ok(services
+                    .iter()
+                    .map(|service| ProbeServiceResult {
+                        service_profile_id: service.id.clone(),
+                        reachable: self.services_reachable,
+                        latency_ms: if self.services_reachable { Some(10) } else { None },
+                        failure_code: if self.services_reachable {
+                            None
+                        } else {
+                            Some("timeout".to_string())
+                        },
+                        message: if self.services_reachable {
+                            None
+                        } else {
+                            Some("Service check timed out".to_string())
+                        },
+                    })
+                    .collect())
             })
         }
     }
 
-    /// Tracks peak concurrency and fails `p-1` without failing the cycle.
+    fn test_service(id: &str) -> ServiceProfile {
+        ServiceProfile {
+            id: id.to_string(),
+            name: format!("svc-{id}"),
+            is_enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn assert_not_tested_services(
+        results: &[ProbeServiceResult],
+        expected_ids: &[&str],
+    ) {
+        assert_eq!(results.len(), expected_ids.len());
+        for (result, expected_id) in results.iter().zip(expected_ids.iter()) {
+            assert_eq!(result.service_profile_id, *expected_id);
+            assert!(!result.reachable);
+            assert_eq!(result.latency_ms, None);
+            assert_eq!(result.failure_code.as_deref(), Some("not_tested"));
+            assert_eq!(
+                result.message.as_deref(),
+                Some("No saved result for this service")
+            );
+        }
+    }
+
+    /// Tracks peak concurrency and fails every stage for `p-1`. A `Notify` keeps
+    /// live stage calls parked until `test_concurrency` of them overlap, so the
+    /// peak is deterministic instead of depending on `yield_now` scheduling.
     struct CountingTransport {
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
+        limit: usize,
+        release: tokio::sync::Notify,
     }
 
     impl CountingTransport {
-        fn new() -> Self {
+        fn new(limit: usize) -> Self {
             Self {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
+                limit,
+                release: tokio::sync::Notify::new(),
             }
         }
 
@@ -744,25 +1195,82 @@ mod tests {
         }
     }
 
+    struct CountingSession {
+        proxy_url: String,
+    }
+
+    impl CountingSession {
+        fn local() -> Self {
+            Self {
+                proxy_url: "http://127.0.0.1:1".to_string(),
+            }
+        }
+    }
+
+    impl ProbeSession for CountingSession {
+        fn proxy_url(&self) -> &str {
+            &self.proxy_url
+        }
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
     impl ProbeTransport for CountingTransport {
-        fn probe_profile<'a>(
+        fn start_session<'a>(
             &'a self,
             profile: &'a Profile,
-            _services: &'a [ServiceProfile],
             _settings: &'a Settings,
             _ctx: ProbeContext<'a>,
-        ) -> ProbeFutureOne<'a> {
+        ) -> StageFuture<'a, Box<dyn ProbeSession>> {
+            Box::pin(async move {
+                if profile.id == "p-1" {
+                    return Err(ProbeError::Io(std::io::Error::other("core failed")));
+                }
+                Ok(Box::new(CountingSession::local()) as Box<dyn ProbeSession>)
+            })
+        }
+
+        fn stage1_ping<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
             Box::pin(async move {
                 let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.max_in_flight.fetch_max(current, Ordering::SeqCst);
-                tokio::task::yield_now().await;
+                // Wait for all permitted slots to be occupied (or a short
+                // timeout when fewer than `limit` profiles remain).
+                if current < self.limit {
+                    tokio::select! {
+                        _ = self.release.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                Ok(Some(ProbeSample {
-                    profile_id: profile.id.clone(),
-                    latency_ms: if profile.id == "p-1" { None } else { Some(1) },
-                    service_results: Vec::new(),
-                }))
+                self.release.notify_waiters();
+                Ok(Some(1))
             })
+        }
+
+        fn stage2_ping<'a>(
+            &'a self,
+            session: &'a dyn ProbeSession,
+            settings: &'a Settings,
+            ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            self.stage1_ping(session, settings, ctx)
+        }
+
+        fn check_services<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _services: &'a [ServiceProfile],
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
@@ -771,20 +1279,38 @@ mod tests {
     #[derive(Default)]
     struct CancellingTransport {
         started: Mutex<Vec<(PathBuf, PathBuf)>>,
-        stops: Mutex<Vec<String>>,
+        stops: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    struct SidecarSession {
+        profile_id: String,
+        config: PathBuf,
+        pid: PathBuf,
+        stops: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ProbeSession for SidecarSession {
+        fn proxy_url(&self) -> &str {
+            "http://127.0.0.1:1"
+        }
+        fn stop(&mut self) -> Result<()> {
+            self.stops.lock().expect("lock stops").push(self.profile_id.clone());
+            let _ = std::fs::remove_file(&self.config);
+            let _ = std::fs::remove_file(&self.pid);
+            Ok(())
+        }
     }
 
     impl ProbeTransport for CancellingTransport {
-        fn probe_profile<'a>(
+        fn start_session<'a>(
             &'a self,
             profile: &'a Profile,
-            _services: &'a [ServiceProfile],
             _settings: &'a Settings,
             ctx: ProbeContext<'a>,
-        ) -> ProbeFutureOne<'a> {
+        ) -> StageFuture<'a, Box<dyn ProbeSession>> {
             Box::pin(async move {
                 if *ctx.cancel.borrow() {
-                    return Ok(None);
+                    return Err(ProbeError::Io(std::io::Error::other("cancelled")));
                 }
                 let system_temp = std::env::temp_dir();
                 let files = ProbeTempFiles::new_in(
@@ -799,21 +1325,46 @@ mod tests {
                     .push((files.config_path.clone(), files.pid_path.clone()));
                 tokio::task::yield_now().await; // stand-in for the port wait
                 let cancelled = *ctx.cancel.borrow();
-                self.stops
-                    .lock()
-                    .expect("lock stops")
-                    .push(profile.id.clone());
-                files.cleanup();
                 if cancelled {
-                    Ok(None)
-                } else {
-                    Ok(Some(ProbeSample {
-                        profile_id: profile.id.clone(),
-                        latency_ms: Some(7),
-                        service_results: Vec::new(),
-                    }))
+                    let _ = std::fs::remove_file(&files.config_path);
+                    let _ = std::fs::remove_file(&files.pid_path);
+                    return Err(ProbeError::Io(std::io::Error::other("cancelled")));
                 }
+                Ok(Box::new(SidecarSession {
+                    profile_id: profile.id.clone(),
+                    config: files.config_path,
+                    pid: files.pid_path,
+                    stops: std::sync::Arc::clone(&self.stops),
+                }) as Box<dyn ProbeSession>)
             })
+        }
+
+        fn stage1_ping<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            Box::pin(async { Ok(Some(7)) })
+        }
+
+        fn stage2_ping<'a>(
+            &'a self,
+            session: &'a dyn ProbeSession,
+            settings: &'a Settings,
+            ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            self.stage1_ping(session, settings, ctx)
+        }
+
+        fn check_services<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _services: &'a [ServiceProfile],
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
@@ -821,20 +1372,58 @@ mod tests {
     /// timeout, spawn failure or stopped core).
     struct FailingTransport;
 
+    struct FailingSession;
+
+    impl ProbeSession for FailingSession {
+        fn proxy_url(&self) -> &str {
+            "http://127.0.0.1:1"
+        }
+        fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
     impl ProbeTransport for FailingTransport {
-        fn probe_profile<'a>(
+        fn start_session<'a>(
             &'a self,
             _profile: &'a Profile,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Box<dyn ProbeSession>> {
+            Box::pin(async { Err(ProbeError::Io(std::io::Error::other("core failed"))) })
+        }
+
+        fn stage1_ping<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn stage2_ping<'a>(
+            &'a self,
+            session: &'a dyn ProbeSession,
+            settings: &'a Settings,
+            ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            self.stage1_ping(session, settings, ctx)
+        }
+
+        fn check_services<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
             _services: &'a [ServiceProfile],
             _settings: &'a Settings,
             _ctx: ProbeContext<'a>,
-        ) -> ProbeFutureOne<'a> {
-            Box::pin(async { Err(ProbeError::Io(std::io::Error::other("core failed"))) })
+        ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
     /// A transient startup failure: the first N attempts for a profile fail,
-    /// subsequent attempts return a healthy sample. Counts every attempt so
+    /// subsequent attempts return a healthy session. Counts every attempt so
     /// the test can assert the retry boundary.
     struct RetryTransport {
         failures_left: Mutex<usize>,
@@ -842,13 +1431,12 @@ mod tests {
     }
 
     impl ProbeTransport for RetryTransport {
-        fn probe_profile<'a>(
+        fn start_session<'a>(
             &'a self,
-            profile: &'a Profile,
-            _services: &'a [ServiceProfile],
+            _profile: &'a Profile,
             _settings: &'a Settings,
             _ctx: ProbeContext<'a>,
-        ) -> ProbeFutureOne<'a> {
+        ) -> StageFuture<'a, Box<dyn ProbeSession>> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             let fail = {
                 let mut left = self.failures_left.lock().expect("lock failures");
@@ -863,12 +1451,36 @@ mod tests {
                 if fail {
                     return Err(ProbeError::Io(std::io::Error::other("core not ready")));
                 }
-                Ok(Some(ProbeSample {
-                    profile_id: profile.id.clone(),
-                    latency_ms: Some(12),
-                    service_results: Vec::new(),
-                }))
+                Ok(Box::new(CountingSession::local()) as Box<dyn ProbeSession>)
             })
+        }
+
+        fn stage1_ping<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            Box::pin(async { Ok(Some(12)) })
+        }
+
+        fn stage2_ping<'a>(
+            &'a self,
+            session: &'a dyn ProbeSession,
+            settings: &'a Settings,
+            ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            self.stage1_ping(session, settings, ctx)
+        }
+
+        fn check_services<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _services: &'a [ServiceProfile],
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
@@ -990,10 +1602,14 @@ mod tests {
     }
 
     fn fake_transport() -> FakeTransport {
-        FakeTransport {
-            // Values stand in for final mixed medians, not raw ping samples.
-            delays: Mutex::new(VecDeque::from([None, Some(817), Some(34)])),
-        }
+        let mut transport = FakeTransport::new();
+        // stage1 + service (10 ms) median per profile, list order:
+        // failed (no ping), slow -> 34, fast -> 20.
+        *transport.stage1.lock().expect("lock stage1") =
+            VecDeque::from([None, Some(817), Some(34)]);
+        *transport.stage2.lock().expect("lock stage2") =
+            VecDeque::from([Some(817), Some(34)]);
+        transport
     }
 
     fn test_profile(id: &str, server_id: &str, sort_index: i64) -> Profile {
@@ -1034,7 +1650,7 @@ mod tests {
             test_concurrency: 3,
             ..Settings::default()
         };
-        let transport = CountingTransport::new();
+        let transport = CountingTransport::new(settings.test_concurrency as usize);
         let (tx, rx) = watch::channel(false);
 
         let samples = probe_cycle_detached(
@@ -1128,6 +1744,547 @@ mod tests {
                 vec![ProbeServerStatus::Testing, ProbeServerStatus::Failed]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wave1_failure_short_circuits_and_synthesizes_not_tested() {
+        let mut transport = FakeTransport::new();
+        *transport.stage1.lock().expect("lock stage1") = VecDeque::from([None]);
+        let profiles = vec![test_profile("p-1", "srv-1", 0)];
+        let services = vec![test_service("svc-1"), test_service("svc-2")];
+        let progress = RecordingProgress::new();
+        let (_tx, rx) = watch::channel(false);
+
+        let samples = probe_cycle_detached(
+            &profiles,
+            &services,
+            &Settings::default(),
+            &transport,
+            &progress,
+            rx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].latency_ms, None);
+        assert_not_tested_services(&samples[0].service_results, &["svc-1", "svc-2"]);
+        assert_eq!(transport.stage1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.stage2_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.stage3_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            progress.servers.lock().expect("lock servers").as_slice(),
+            &[
+                ProbeServerEvent {
+                    profile_id: "p-1".to_string(),
+                    status: ProbeServerStatus::Testing,
+                    latency_ms: None,
+                    service_results: Vec::new(),
+                    scope: ProbeScope::Mass,
+                },
+                ProbeServerEvent {
+                    profile_id: "p-1".to_string(),
+                    status: ProbeServerStatus::Failed,
+                    latency_ms: None,
+                    service_results: samples[0].service_results.clone(),
+                    scope: ProbeScope::Mass,
+                },
+            ]
+        );
+        assert_eq!(
+            progress.progress.lock().expect("lock progress").as_slice(),
+            &[(1, 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_failure_keeps_stage1_sample_and_skips_services() {
+        let mut transport = FakeTransport::new();
+        *transport.stage1.lock().expect("lock stage1") = VecDeque::from([Some(40)]);
+        *transport.stage2.lock().expect("lock stage2") = VecDeque::from([None]);
+        let profiles = vec![test_profile("p-1", "srv-1", 0)];
+        let services = vec![test_service("svc-1"), test_service("svc-2")];
+        let progress = RecordingProgress::new();
+        let (_tx, rx) = watch::channel(false);
+
+        let samples = probe_cycle_detached(
+            &profiles,
+            &services,
+            &Settings::default(),
+            &transport,
+            &progress,
+            rx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].latency_ms, Some(40));
+        assert_not_tested_services(&samples[0].service_results, &["svc-1", "svc-2"]);
+        assert_eq!(transport.stage1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.stage2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.stage3_calls.load(Ordering::SeqCst), 0);
+        let events = progress.servers.lock().expect("lock servers");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].status, ProbeServerStatus::Testing);
+        assert_eq!(events[1].status, ProbeServerStatus::Failed);
+        assert_eq!(events[1].latency_ms, Some(40));
+        assert_eq!(events[1].service_results, samples[0].service_results);
+    }
+
+    #[tokio::test]
+    async fn both_ping_stages_contribute_distinct_samples_to_final_median() {
+        let mut transport = FakeTransport::new();
+        *transport.stage1.lock().expect("lock stage1") = VecDeque::from([Some(20)]);
+        *transport.stage2.lock().expect("lock stage2") = VecDeque::from([Some(60)]);
+        let profiles = vec![test_profile("p-1", "srv-1", 0)];
+        let services = Vec::new();
+        let settings = Settings::default();
+        let progress = RecordingProgress::new();
+        let (_tx, rx) = watch::channel(false);
+
+        let samples = probe_cycle_detached(
+            &profiles,
+            &services,
+            &settings,
+            &transport,
+            &progress,
+            rx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+
+        assert_eq!(samples.len(), 1);
+        // Median of [20, 60] with integer floor-average = 40, not 20 or 60.
+        assert_eq!(samples[0].latency_ms, Some(40));
+        assert_eq!(transport.stage1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.stage2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.stage3_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn not_tested_synthesis_preserves_saved_service_details() {
+        let mut conn = test_conn();
+        subscription_repo::insert(
+            &conn,
+            &Subscription {
+                id: "sub-1".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("insert subscription");
+        let service = test_service("svc-1");
+        service_profile_repo::insert(&conn, &service).expect("insert service");
+        let profile = test_profile("p-1", "srv-1", 0);
+        profile_repo::upsert_many(&conn, std::slice::from_ref(&profile)).expect("upsert profile");
+        let before = Utc::now() - chrono::Duration::seconds(30);
+        profile_repo::upsert_service_result(
+            &mut conn,
+            "p-1",
+            "svc-1",
+            true,
+            Some(12),
+            None,
+            None,
+            before,
+        )
+        .expect("seed saved result");
+
+        let mut transport = FakeTransport::new();
+        *transport.stage1.lock().expect("lock stage1") = VecDeque::from([None]);
+        let progress = RecordingProgress::new();
+        let (_tx, rx) = watch::channel(false);
+        let samples = probe_cycle_detached(
+            std::slice::from_ref(&profile),
+            &[service],
+            &Settings::default(),
+            &transport,
+            &progress,
+            rx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+        assert_not_tested_services(&samples[0].service_results, &["svc-1"]);
+
+        persist_probe_samples(
+            &mut conn,
+            &samples,
+            &progress,
+            PersistOptions {
+                sort: false,
+                cancelled: false,
+            },
+        )
+        .expect("persist samples");
+
+        let stored = profile_repo::list_service_results(&conn).expect("list results");
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].reachable);
+        assert_eq!(stored[0].latency_ms, Some(12));
+    }
+
+    #[tokio::test]
+    async fn one_core_per_server_and_live_core_cap() {
+        /// Holds one live session per profile across all three stages, with a
+        /// short yield in each stage so peak live sessions are observable.
+        struct LiveSessionTransport {
+            live: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+            starts: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+            stage3_calls: Arc<AtomicUsize>,
+        }
+
+        struct LiveSession {
+            live: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+        }
+
+        impl ProbeSession for LiveSession {
+            fn proxy_url(&self) -> &str {
+                "http://127.0.0.1:1"
+            }
+            fn stop(&mut self) -> Result<()> {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        impl ProbeTransport for LiveSessionTransport {
+            fn start_session<'a>(
+                &'a self,
+                _profile: &'a Profile,
+                _settings: &'a Settings,
+                _ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Box<dyn ProbeSession>> {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+                let live = Arc::clone(&self.live);
+                let peak = Arc::clone(&self.peak);
+                let stops = Arc::clone(&self.stops);
+                Box::pin(async move {
+                    let current = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok(Box::new(LiveSession { live, stops }) as Box<dyn ProbeSession>)
+                })
+            }
+
+            fn stage1_ping<'a>(
+                &'a self,
+                _session: &'a dyn ProbeSession,
+                _settings: &'a Settings,
+                _ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Option<u64>> {
+                Box::pin(async {
+                    tokio::task::yield_now().await;
+                    Ok(Some(25))
+                })
+            }
+
+            fn stage2_ping<'a>(
+                &'a self,
+                session: &'a dyn ProbeSession,
+                settings: &'a Settings,
+                ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Option<u64>> {
+                self.stage1_ping(session, settings, ctx)
+            }
+
+            fn check_services<'a>(
+                &'a self,
+                _session: &'a dyn ProbeSession,
+                services: &'a [ServiceProfile],
+                _settings: &'a Settings,
+                _ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+                self.stage3_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    Ok(services
+                        .iter()
+                        .map(|service| ProbeServiceResult {
+                            service_profile_id: service.id.clone(),
+                            reachable: true,
+                            latency_ms: Some(10),
+                            failure_code: None,
+                            message: None,
+                        })
+                        .collect())
+                })
+            }
+        }
+
+        let profiles: Vec<Profile> = (0..6)
+            .map(|index| {
+                test_profile(&format!("p-{index}"), &format!("srv-{index}"), index)
+            })
+            .collect();
+        let services = vec![test_service("svc-1")];
+        let settings = Settings {
+            test_concurrency: 2,
+            ..Settings::default()
+        };
+        let transport = LiveSessionTransport {
+            live: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+            starts: Arc::new(AtomicUsize::new(0)),
+            stops: Arc::new(AtomicUsize::new(0)),
+            stage3_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let progress = RecordingProgress::new();
+        let (_tx, rx) = watch::channel(false);
+
+        let samples = probe_cycle_detached(
+            &profiles,
+            &services,
+            &settings,
+            &transport,
+            &progress,
+            rx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+
+        assert_eq!(samples.len(), 6);
+        assert_eq!(transport.starts.load(Ordering::SeqCst), 6);
+        assert_eq!(transport.stops.load(Ordering::SeqCst), 6);
+        assert_eq!(transport.live.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.stage3_calls.load(Ordering::SeqCst), 6);
+        assert!(
+            transport.peak.load(Ordering::SeqCst) <= 2,
+            "live cores must never exceed test_concurrency"
+        );
+        assert_eq!(transport.peak.load(Ordering::SeqCst), 2);
+        assert!(samples.iter().all(|sample| sample.latency_ms.is_some()));
+    }
+
+    #[tokio::test]
+    async fn cancellation_between_waves_stops_live_sessions_and_cleans_sidecars() {
+        /// Cancels after the first `Done` event; queued profiles must start no
+        /// new cores, live sessions must stop exactly once and sidecars must be
+        /// removed. `Drop` mirrors `CoreSession::Drop` so cleanup is asserted
+        /// even when a session is dropped without an explicit `stop()`.
+        struct BetweenWaveTransport {
+            started: Mutex<Vec<(PathBuf, PathBuf)>>,
+            stops: std::sync::Arc<Mutex<Vec<String>>>,
+        }
+
+        struct BetweenWaveSession {
+            profile_id: String,
+            config: PathBuf,
+            pid: PathBuf,
+            stops: std::sync::Arc<Mutex<Vec<String>>>,
+            stopped: bool,
+        }
+
+        impl BetweenWaveSession {
+            fn stop_once(&mut self) {
+                if self.stopped {
+                    return;
+                }
+                self.stopped = true;
+                self.stops
+                    .lock()
+                    .expect("lock stops")
+                    .push(self.profile_id.clone());
+                let _ = std::fs::remove_file(&self.config);
+                let _ = std::fs::remove_file(&self.pid);
+            }
+        }
+
+        impl ProbeSession for BetweenWaveSession {
+            fn proxy_url(&self) -> &str {
+                "http://127.0.0.1:1"
+            }
+            fn stop(&mut self) -> Result<()> {
+                self.stop_once();
+                Ok(())
+            }
+        }
+
+        impl Drop for BetweenWaveSession {
+            fn drop(&mut self) {
+                self.stop_once();
+            }
+        }
+
+        impl ProbeTransport for BetweenWaveTransport {
+            fn start_session<'a>(
+                &'a self,
+                profile: &'a Profile,
+                _settings: &'a Settings,
+                ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Box<dyn ProbeSession>> {
+                Box::pin(async move {
+                    if *ctx.cancel.borrow() {
+                        return Err(ProbeError::Io(std::io::Error::other("cancelled")));
+                    }
+                    let system_temp = std::env::temp_dir();
+                    let files = ProbeTempFiles::new_in(
+                        ctx.temp_dir.unwrap_or(system_temp.as_path()),
+                    )
+                    .expect("temp files");
+                    std::fs::write(&files.config_path, "{}").expect("write config");
+                    files.write_pid(4242).expect("write pid");
+                    self.started
+                        .lock()
+                        .expect("lock started")
+                        .push((files.config_path.clone(), files.pid_path.clone()));
+                    tokio::task::yield_now().await;
+                    if *ctx.cancel.borrow() {
+                        let _ = std::fs::remove_file(&files.config_path);
+                        let _ = std::fs::remove_file(&files.pid_path);
+                        return Err(ProbeError::Io(std::io::Error::other("cancelled")));
+                    }
+                    Ok(Box::new(BetweenWaveSession {
+                        profile_id: profile.id.clone(),
+                        config: files.config_path,
+                        pid: files.pid_path,
+                        stops: std::sync::Arc::clone(&self.stops),
+                        stopped: false,
+                    }) as Box<dyn ProbeSession>)
+                })
+            }
+
+            fn stage1_ping<'a>(
+                &'a self,
+                _session: &'a dyn ProbeSession,
+                _settings: &'a Settings,
+                _ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Option<u64>> {
+                Box::pin(async { Ok(Some(7)) })
+            }
+
+            fn stage2_ping<'a>(
+                &'a self,
+                session: &'a dyn ProbeSession,
+                settings: &'a Settings,
+                ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Option<u64>> {
+                self.stage1_ping(session, settings, ctx)
+            }
+
+            fn check_services<'a>(
+                &'a self,
+                _session: &'a dyn ProbeSession,
+                services: &'a [ServiceProfile],
+                _settings: &'a Settings,
+                _ctx: ProbeContext<'a>,
+            ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+                Box::pin(async move {
+                    Ok(services
+                        .iter()
+                        .map(|service| ProbeServiceResult {
+                            service_profile_id: service.id.clone(),
+                            reachable: true,
+                            latency_ms: Some(10),
+                            failure_code: None,
+                            message: None,
+                        })
+                        .collect())
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let profiles: Vec<Profile> = (0..4)
+            .map(|index| {
+                test_profile(&format!("p-{index}"), &format!("srv-{index}"), index)
+            })
+            .collect();
+        let services = vec![test_service("svc-1")];
+        let settings = Settings {
+            test_concurrency: 2,
+            ..Settings::default()
+        };
+        let (tx, rx) = watch::channel(false);
+        let transport = BetweenWaveTransport {
+            started: Mutex::new(Vec::new()),
+            stops: std::sync::Arc::new(Mutex::new(Vec::new())),
+        };
+        let progress = RecordingProgress::cancelling(tx);
+
+        let samples = probe_cycle_detached(
+            &profiles,
+            &services,
+            &settings,
+            &transport,
+            &progress,
+            rx,
+            Some(dir.path()),
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+
+        let started = transport.started.lock().expect("lock started");
+        assert!(
+            started.len() <= 2,
+            "queued profiles must not start cores after cancellation"
+        );
+        assert!(!started.is_empty());
+        for (config, pid) in started.iter() {
+            assert!(!config.exists(), "config sidecar removed");
+            assert!(!pid.exists(), "pid sidecar removed");
+        }
+        let stops = transport.stops.lock().expect("lock stops");
+        assert_eq!(
+            stops.len(),
+            started.len(),
+            "every live session stopped exactly once"
+        );
+        // No terminal event or progress may be emitted for a profile whose
+        // core never started after the stop flag flipped.
+        let events = progress.servers.lock().expect("lock servers");
+        let testing: Vec<_> = events
+            .iter()
+            .filter(|event| event.status == ProbeServerStatus::Testing)
+            .collect();
+        let terminal: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.status,
+                    ProbeServerStatus::Done
+                        | ProbeServerStatus::Failed
+                        | ProbeServerStatus::Cancelled
+                )
+            })
+            .collect();
+        assert!(
+            terminal.iter().all(|event| {
+                testing
+                    .iter()
+                    .any(|start| start.profile_id == event.profile_id)
+            }),
+            "every terminal event is preceded by testing"
+        );
+        assert!(
+            testing.len() <= started.len() + 1,
+            "at most one testing event for a profile cancelled before spawn"
+        );
+        let progress_entries = progress.progress.lock().expect("lock progress");
+        assert!(
+            progress_entries.len() <= samples.len(),
+            "cancelled profiles are excluded from progress"
+        );
     }
 
     #[tokio::test]
@@ -1335,7 +2492,7 @@ mod tests {
             &profiles,
             &[],
             &Settings::default(),
-            &CountingTransport::new(),
+            &CountingTransport::new(Settings::default().test_concurrency as usize),
             &progress,
             rx,
             None,
@@ -1390,10 +2547,15 @@ mod tests {
     #[tokio::test]
     async fn probe_cycle_writes_service_results() {
         let mut conn = seeded_conn();
+        let mut transport = FakeTransport::new();
+        *transport.stage1.lock().expect("lock stage1") =
+            VecDeque::from([Some(34), Some(20), Some(25)]);
+        *transport.stage2.lock().expect("lock stage2") =
+            VecDeque::from([Some(34), Some(20), Some(25)]);
         run_probe_cycle_with(
             &mut conn,
             &Settings::default(),
-            &fake_transport(),
+            &transport,
             &SilentProgress,
         )
         .await
@@ -1432,8 +2594,8 @@ mod tests {
         );
     }
 
-    /// A stop fired while the delay/service GETs are in flight must abort the
-    /// HTTP phase promptly instead of waiting out `test_timeout_ms` per core.
+    /// A stop fired while a stage is in flight must abort promptly instead of
+    /// waiting out `test_timeout_ms` per core.
     #[tokio::test]
     async fn cancellation_during_http_phase_aborts_probe() {
         use crate::probe::test_support::spawn_mock_proxy;
@@ -1446,16 +2608,28 @@ mod tests {
             ..Settings::default()
         };
         let profile = test_profile("p-1", "srv-1", 0);
-        let services: Vec<ServiceProfile> = Vec::new();
         let (tx, rx) = watch::channel(false);
         let stopper = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
             tx.send(true).expect("send cancellation");
         });
 
+        let transport = XrayProbeTransport;
+        let session: Box<dyn ProbeSession> = Box::new(CountingSession {
+            proxy_url: proxy.clone(),
+        });
         let result = tokio::time::timeout(
             Duration::from_millis(400),
-            probe_http_phase(&profile, &services, &settings, &proxy, rx),
+            cancelable_stage(
+                Box::pin(transport.stage1_ping(session.as_ref(), &settings, ProbeContext {
+                    cancel: &rx,
+                    job: &JobHandle::create().expect("job"),
+                    temp_dir: None,
+                    binaries_dir: None,
+                    asset_dir: None,
+                })),
+                rx.clone(),
+            ),
         )
         .await
         .expect("HTTP phase must observe cancellation promptly");
@@ -1466,25 +2640,48 @@ mod tests {
     struct DetailTransport;
 
     impl ProbeTransport for DetailTransport {
-        fn probe_profile<'a>(
+        fn start_session<'a>(
             &'a self,
-            profile: &'a Profile,
+            _profile: &'a Profile,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Box<dyn ProbeSession>> {
+            Box::pin(async { Ok(Box::new(CountingSession::local()) as Box<dyn ProbeSession>) })
+        }
+
+        fn stage1_ping<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
+            _settings: &'a Settings,
+            _ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            Box::pin(async { Ok(Some(321)) })
+        }
+
+        fn stage2_ping<'a>(
+            &'a self,
+            session: &'a dyn ProbeSession,
+            settings: &'a Settings,
+            ctx: ProbeContext<'a>,
+        ) -> StageFuture<'a, Option<u64>> {
+            self.stage1_ping(session, settings, ctx)
+        }
+
+        fn check_services<'a>(
+            &'a self,
+            _session: &'a dyn ProbeSession,
             _services: &'a [ServiceProfile],
             _settings: &'a Settings,
             _ctx: ProbeContext<'a>,
-        ) -> ProbeFutureOne<'a> {
-            Box::pin(async move {
-                Ok(Some(ProbeSample {
-                    profile_id: profile.id.clone(),
-                    latency_ms: Some(321),
-                    service_results: vec![ProbeServiceResult {
-                        service_profile_id: "svc-1".to_string(),
-                        reachable: false,
-                        latency_ms: Some(123),
-                        failure_code: Some("body_too_short".to_string()),
-                        message: Some("Response body was too short".to_string()),
-                    }],
-                }))
+        ) -> StageFuture<'a, Vec<ProbeServiceResult>> {
+            Box::pin(async {
+                Ok(vec![ProbeServiceResult {
+                    service_profile_id: "svc-1".to_string(),
+                    reachable: false,
+                    latency_ms: Some(123),
+                    failure_code: Some("body_too_short".to_string()),
+                    message: Some("Response body was too short".to_string()),
+                }])
             })
         }
     }
