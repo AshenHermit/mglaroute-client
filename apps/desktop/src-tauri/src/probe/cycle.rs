@@ -33,11 +33,15 @@ pub const XRAY_STARTUP_TIMEOUT_MS: u64 = 2000;
 /// Infrastructure retry count for a failed core startup (port timeout, spawn
 /// error). Network-level results are never retried.
 const PROBE_CORE_RETRIES: usize = 2;
-/// Delay between startup retries and between the two status-only ping GETs.
+/// Delay between startup retries.
 const PROBE_RETRY_DELAY_MS: u64 = 200;
+/// Gap between the two status-only ping GETs.
+const PROBE_PING_GAP_MS: u64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
+    #[error("probe cancelled")]
+    Cancelled,
     #[error("storage failure: {0}")]
     Storage(#[from] rusqlite::Error),
     #[error("config failure: {0}")]
@@ -181,7 +185,9 @@ pub trait ProbeTransport: Send + Sync {
     ) -> StageFuture<'a, Vec<ProbeServiceResult>>;
 }
 
-/// Terminal state of one profile probe.
+/// Terminal state of one profile probe. `status: None` means the future never
+/// started a core (cancelled before its permit was acquired), so no terminal
+/// event or progress is emitted for it.
 struct WaveOutcome {
     profile_id: String,
     terminal: Option<ProbeSample>,
@@ -214,10 +220,10 @@ pub async fn run_probe_cycle(conn: &mut Connection, settings: &Settings) -> Resu
 }
 /// Slow/network phase only. Takes owned inputs so callers can release the
 /// SQLite mutex while xray is running; a stalled probe must never block
-/// unrelated reads such as `settings_get`. Three waves share one live core
-/// pool of at most `test_concurrency` sessions: stage 1 and stage 2 are
-/// status-only GETs to `ping_url`, and only passers reach the service checks.
-/// Progress counts real samples only — cancelled profiles are excluded.
+/// unrelated reads such as `settings_get`. Each profile runs all three staged
+/// checks on one live core (status-only GETs to `ping_url`, then service
+/// checks), bounded by `test_concurrency` live sessions. Terminal events and
+/// progress fire as each profile settles; cancelled profiles are excluded.
 pub async fn probe_cycle_detached(
     profiles: &[Profile],
     services: &[ServiceProfile],
@@ -242,16 +248,15 @@ pub async fn probe_cycle_detached(
     let permits = Arc::new(Semaphore::new(limit));
     let mut samples = Vec::with_capacity(total);
     let mut tested = 0usize;
-    // Each batch holds at most `limit` live cores while running all three
-    // stages per profile. A second batch starts only after the previous one
-    // has stopped its cores, so no wave can starve on permits.
-    for batch in profiles.chunks(limit) {
-        if *cancel.borrow() {
-            break;
-        }
-        let mut futures = Vec::with_capacity(batch.len());
-        for profile in batch {
-            futures.push(run_staged_profile(
+    // Futures are lazy: building them all up front costs nothing and gives
+    // `buffer_unordered` a concrete future type. Each future acquires an owned
+    // permit covering all three stages, so live cores stay <= `limit` while
+    // terminal events and progress arrive incrementally instead of waiting for
+    // a whole batch barrier.
+    let futures: Vec<_> = profiles
+        .iter()
+        .map(|profile| {
+            run_staged_profile(
                 profile,
                 services,
                 settings,
@@ -259,11 +264,20 @@ pub async fn probe_cycle_detached(
                 progress,
                 ctx,
                 permits.clone(),
-            ));
-        }
-        let outcomes = stream::iter(futures).buffer_unordered(limit).collect::<Vec<_>>().await;
-        for outcome in outcomes {
-            settle_outcome(outcome, progress, &mut samples, &mut tested, total);
+            )
+        })
+        .collect();
+    let mut ordered = stream::iter(futures).buffer_unordered(limit);
+
+    if *cancel.borrow() {
+        return Ok(samples);
+    }
+    while let Some(outcome) = ordered.next().await {
+        settle_outcome(outcome, progress, &mut samples, &mut tested, total);
+        // A stop request becomes effective before the next queued future is
+        // polled, so one click prevents further temp-core spawns.
+        if *cancel.borrow() {
+            break;
         }
     }
     // `probe-cancelled` is emitted by `probe_cancel` when the stop is accepted,
@@ -304,30 +318,6 @@ fn settle_outcome(
     }
 }
 
-fn probe_with_retry<'a>(
-    transport: &'a dyn ProbeTransport,
-    profile: &'a Profile,
-    settings: &'a Settings,
-    ctx: ProbeContext<'a>,
-) -> StageFuture<'a, Option<Box<dyn ProbeSession>>> {
-    Box::pin(async move {
-        loop {
-            match start_session_with_retry(transport, profile, settings, ctx).await {
-                Err(error) => return Err(error),
-                Ok(Some(session)) => return Ok(Some(session)),
-                Ok(None) => {
-                    if *ctx.cancel.borrow() {
-                        return Ok(None);
-                    }
-                    // A transient port timeout is retried on a fresh session
-                    // while the stop flag is clear.
-                    tokio::time::sleep(Duration::from_millis(PROBE_RETRY_DELAY_MS)).await;
-                }
-            }
-        }
-    })
-}
-
 async fn start_session_with_retry(
     transport: &dyn ProbeTransport,
     profile: &Profile,
@@ -348,6 +338,7 @@ async fn start_session_with_retry(
         match result {
             None => return Ok(None),
             Some(Ok(session)) => return Ok(Some(session)),
+            Some(Err(ProbeError::Cancelled)) => return Ok(None),
             Some(Err(error)) => {
                 attempt += 1;
                 if attempt > PROBE_CORE_RETRIES || *ctx.cancel.borrow() {
@@ -376,7 +367,7 @@ async fn run_staged_profile<'a>(
         return WaveOutcome {
             profile_id,
             terminal: None,
-            status: Some(ProbeServerStatus::Cancelled),
+            status: None,
         };
     }
     let permit = match permits.clone().acquire_owned().await {
@@ -385,7 +376,7 @@ async fn run_staged_profile<'a>(
             return WaveOutcome {
                 profile_id,
                 terminal: None,
-                status: Some(ProbeServerStatus::Cancelled),
+                status: None,
             }
         }
     };
@@ -393,7 +384,7 @@ async fn run_staged_profile<'a>(
         return WaveOutcome {
             profile_id,
             terminal: None,
-            status: Some(ProbeServerStatus::Cancelled),
+            status: None,
         };
     }
 
@@ -404,7 +395,7 @@ async fn run_staged_profile<'a>(
         service_results: Vec::new(),
         ..Default::default()
     });
-    let mut session = match probe_with_retry(transport, profile, settings, ctx).await {
+    let mut session = match start_session_with_retry(transport, profile, settings, ctx).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return WaveOutcome {
@@ -458,7 +449,7 @@ async fn run_staged_profile<'a>(
         }
     }
 
-    // Stage 2: one more status-only GET, 100 ms apart.
+    // Stage 2: one more status-only GET, ~100 ms after stage 1.
     if *cancel.borrow() {
         let _ = session.stop();
         return WaveOutcome {
@@ -478,7 +469,7 @@ async fn run_staged_profile<'a>(
                 };
             }
         }
-        _ = tokio::time::sleep(Duration::from_millis(PROBE_RETRY_DELAY_MS)) => {}
+        _ = tokio::time::sleep(Duration::from_millis(PROBE_PING_GAP_MS)) => {}
     }
     let ping = cancelable_stage(
         Box::pin(transport.stage2_ping(session.as_ref(), settings, ctx)),
@@ -623,6 +614,11 @@ pub fn persist_probe_samples(
                 checked_at,
             )?;
             for result in &sample.service_results {
+                // `not_tested` is a UI synthesis for skipped stages, not a
+                // measurement: never overwrite previously saved service details.
+                if result.failure_code.as_deref() == Some("not_tested") {
+                    continue;
+                }
                 profile_repo::upsert_service_result(
                     conn,
                     &sample.profile_id,
@@ -879,7 +875,7 @@ impl ProbeTransport for XrayProbeTransport {
         Box::pin(async move {
             match start_core_session(profile, ctx).await? {
                 Some(session) => Ok(session),
-                None => Err(ProbeError::Io(std::io::Error::other("probe cancelled"))),
+                None => Err(ProbeError::Cancelled),
             }
         })
     }
@@ -913,13 +909,6 @@ impl ProbeTransport for XrayProbeTransport {
         Box::pin(async move {
             if *ctx.cancel.borrow() {
                 return Ok(None);
-            }
-            let mut cancel = (*ctx.cancel).clone();
-            tokio::select! {
-                _ = cancel.changed() => {
-                    if *cancel.borrow() { return Ok(None); }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
             let outcome = ping_once(
                 session.proxy_url(),
@@ -1181,17 +1170,23 @@ mod tests {
         }
     }
 
-    /// Tracks peak concurrency and fails every stage for `p-1`.
+    /// Tracks peak concurrency and fails every stage for `p-1`. A `Notify` keeps
+    /// live stage calls parked until `test_concurrency` of them overlap, so the
+    /// peak is deterministic instead of depending on `yield_now` scheduling.
     struct CountingTransport {
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
+        limit: usize,
+        release: tokio::sync::Notify,
     }
 
     impl CountingTransport {
-        fn new() -> Self {
+        fn new(limit: usize) -> Self {
             Self {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
+                limit,
+                release: tokio::sync::Notify::new(),
             }
         }
 
@@ -1245,8 +1240,16 @@ mod tests {
             Box::pin(async move {
                 let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 self.max_in_flight.fetch_max(current, Ordering::SeqCst);
-                tokio::task::yield_now().await;
+                // Wait for all permitted slots to be occupied (or a short
+                // timeout when fewer than `limit` profiles remain).
+                if current < self.limit {
+                    tokio::select! {
+                        _ = self.release.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.release.notify_waiters();
                 Ok(Some(1))
             })
         }
@@ -1647,7 +1650,7 @@ mod tests {
             test_concurrency: 3,
             ..Settings::default()
         };
-        let transport = CountingTransport::new();
+        let transport = CountingTransport::new(settings.test_concurrency as usize);
         let (tx, rx) = watch::channel(false);
 
         let samples = probe_cycle_detached(
@@ -1836,6 +1839,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_ping_stages_contribute_distinct_samples_to_final_median() {
+        let mut transport = FakeTransport::new();
+        *transport.stage1.lock().expect("lock stage1") = VecDeque::from([Some(20)]);
+        *transport.stage2.lock().expect("lock stage2") = VecDeque::from([Some(60)]);
+        let profiles = vec![test_profile("p-1", "srv-1", 0)];
+        let services = Vec::new();
+        let settings = Settings::default();
+        let progress = RecordingProgress::new();
+        let (_tx, rx) = watch::channel(false);
+
+        let samples = probe_cycle_detached(
+            &profiles,
+            &services,
+            &settings,
+            &transport,
+            &progress,
+            rx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+
+        assert_eq!(samples.len(), 1);
+        // Median of [20, 60] with integer floor-average = 40, not 20 or 60.
+        assert_eq!(samples[0].latency_ms, Some(40));
+        assert_eq!(transport.stage1_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.stage2_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.stage3_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn not_tested_synthesis_preserves_saved_service_details() {
+        let mut conn = test_conn();
+        subscription_repo::insert(
+            &conn,
+            &Subscription {
+                id: "sub-1".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("insert subscription");
+        let service = test_service("svc-1");
+        service_profile_repo::insert(&conn, &service).expect("insert service");
+        let profile = test_profile("p-1", "srv-1", 0);
+        profile_repo::upsert_many(&conn, std::slice::from_ref(&profile)).expect("upsert profile");
+        let before = Utc::now() - chrono::Duration::seconds(30);
+        profile_repo::upsert_service_result(
+            &mut conn,
+            "p-1",
+            "svc-1",
+            true,
+            Some(12),
+            None,
+            None,
+            before,
+        )
+        .expect("seed saved result");
+
+        let mut transport = FakeTransport::new();
+        *transport.stage1.lock().expect("lock stage1") = VecDeque::from([None]);
+        let progress = RecordingProgress::new();
+        let (_tx, rx) = watch::channel(false);
+        let samples = probe_cycle_detached(
+            std::slice::from_ref(&profile),
+            &[service],
+            &Settings::default(),
+            &transport,
+            &progress,
+            rx,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("probe cycle");
+        assert_not_tested_services(&samples[0].service_results, &["svc-1"]);
+
+        persist_probe_samples(
+            &mut conn,
+            &samples,
+            &progress,
+            PersistOptions {
+                sort: false,
+                cancelled: false,
+            },
+        )
+        .expect("persist samples");
+
+        let stored = profile_repo::list_service_results(&conn).expect("list results");
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].reachable);
+        assert_eq!(stored[0].latency_ms, Some(12));
+    }
+
+    #[tokio::test]
     async fn one_core_per_server_and_live_core_cap() {
         /// Holds one live session per profile across all three stages, with a
         /// short yield in each stage so peak live sessions are observable.
@@ -1976,9 +2076,10 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_between_waves_stops_live_sessions_and_cleans_sidecars() {
-        /// Cancels after the first `Done` event (end of wave 1 for all
-        /// passers); wave 2+ must start no new cores and all live sessions and
-        /// sidecars must be cleaned up.
+        /// Cancels after the first `Done` event; queued profiles must start no
+        /// new cores, live sessions must stop exactly once and sidecars must be
+        /// removed. `Drop` mirrors `CoreSession::Drop` so cleanup is asserted
+        /// even when a session is dropped without an explicit `stop()`.
         struct BetweenWaveTransport {
             started: Mutex<Vec<(PathBuf, PathBuf)>>,
             stops: std::sync::Arc<Mutex<Vec<String>>>,
@@ -1989,6 +2090,22 @@ mod tests {
             config: PathBuf,
             pid: PathBuf,
             stops: std::sync::Arc<Mutex<Vec<String>>>,
+            stopped: bool,
+        }
+
+        impl BetweenWaveSession {
+            fn stop_once(&mut self) {
+                if self.stopped {
+                    return;
+                }
+                self.stopped = true;
+                self.stops
+                    .lock()
+                    .expect("lock stops")
+                    .push(self.profile_id.clone());
+                let _ = std::fs::remove_file(&self.config);
+                let _ = std::fs::remove_file(&self.pid);
+            }
         }
 
         impl ProbeSession for BetweenWaveSession {
@@ -1996,13 +2113,14 @@ mod tests {
                 "http://127.0.0.1:1"
             }
             fn stop(&mut self) -> Result<()> {
-                self.stops
-                    .lock()
-                    .expect("lock stops")
-                    .push(self.profile_id.clone());
-                let _ = std::fs::remove_file(&self.config);
-                let _ = std::fs::remove_file(&self.pid);
+                self.stop_once();
                 Ok(())
+            }
+        }
+
+        impl Drop for BetweenWaveSession {
+            fn drop(&mut self) {
+                self.stop_once();
             }
         }
 
@@ -2039,6 +2157,7 @@ mod tests {
                         config: files.config_path,
                         pid: files.pid_path,
                         stops: std::sync::Arc::clone(&self.stops),
+                        stopped: false,
                     }) as Box<dyn ProbeSession>)
                 })
             }
@@ -2101,7 +2220,7 @@ mod tests {
         };
         let progress = RecordingProgress::cancelling(tx);
 
-        probe_cycle_detached(
+        let samples = probe_cycle_detached(
             &profiles,
             &services,
             &settings,
@@ -2116,18 +2235,55 @@ mod tests {
         .expect("probe cycle");
 
         let started = transport.started.lock().expect("lock started");
-        assert_eq!(started.len(), 2, "no cores start after cancellation");
+        assert!(
+            started.len() <= 2,
+            "queued profiles must not start cores after cancellation"
+        );
+        assert!(!started.is_empty());
         for (config, pid) in started.iter() {
             assert!(!config.exists(), "config sidecar removed");
             assert!(!pid.exists(), "pid sidecar removed");
         }
         let stops = transport.stops.lock().expect("lock stops");
-        assert_eq!(stops.len(), 2, "every live session stopped");
-        let events = progress.servers.lock().expect("lock servers");
         assert_eq!(
-            events.len(),
-            4,
-            "one testing + one terminal event per started profile"
+            stops.len(),
+            started.len(),
+            "every live session stopped exactly once"
+        );
+        // No terminal event or progress may be emitted for a profile whose
+        // core never started after the stop flag flipped.
+        let events = progress.servers.lock().expect("lock servers");
+        let testing: Vec<_> = events
+            .iter()
+            .filter(|event| event.status == ProbeServerStatus::Testing)
+            .collect();
+        let terminal: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.status,
+                    ProbeServerStatus::Done
+                        | ProbeServerStatus::Failed
+                        | ProbeServerStatus::Cancelled
+                )
+            })
+            .collect();
+        assert!(
+            terminal.iter().all(|event| {
+                testing
+                    .iter()
+                    .any(|start| start.profile_id == event.profile_id)
+            }),
+            "every terminal event is preceded by testing"
+        );
+        assert!(
+            testing.len() <= started.len() + 1,
+            "at most one testing event for a profile cancelled before spawn"
+        );
+        let progress_entries = progress.progress.lock().expect("lock progress");
+        assert!(
+            progress_entries.len() <= samples.len(),
+            "cancelled profiles are excluded from progress"
         );
     }
 
@@ -2336,7 +2492,7 @@ mod tests {
             &profiles,
             &[],
             &Settings::default(),
-            &CountingTransport::new(),
+            &CountingTransport::new(Settings::default().test_concurrency as usize),
             &progress,
             rx,
             None,
