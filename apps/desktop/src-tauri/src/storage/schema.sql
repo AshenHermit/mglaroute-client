@@ -1,4 +1,4 @@
-PRAGMA user_version = 12;
+PRAGMA user_version = 13;
 
 CREATE TABLE IF NOT EXISTS subscriptions (
     id TEXT PRIMARY KEY,
@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS profiles (
     raw_config TEXT NOT NULL DEFAULT '{}',
     present INTEGER NOT NULL DEFAULT 1,
     blacklisted INTEGER NOT NULL DEFAULT 0,
+    inbound_auth_id TEXT,
+    inbound_auth_password TEXT,
     latency_ms INTEGER,
     reachable INTEGER NOT NULL DEFAULT 0,
     checked_at TEXT,
@@ -98,7 +100,10 @@ CREATE TABLE IF NOT EXISTS settings (
     ping_url TEXT NOT NULL DEFAULT 'https://www.google.com/generate_204',
     local_proxy_port INTEGER NOT NULL DEFAULT 10808,
     proxy_exclusions TEXT NOT NULL DEFAULT '[]',
-    system_proxy_enabled INTEGER NOT NULL DEFAULT 1
+    system_proxy_enabled INTEGER NOT NULL DEFAULT 1,
+    connection_host TEXT NOT NULL DEFAULT '127.0.0.1',
+    remote_dns_enabled INTEGER NOT NULL DEFAULT 0,
+    remote_dns_servers TEXT NOT NULL DEFAULT '["https://doh.pub/dns-query","https://dns.alidns.com/dns-query","https://cloudflare-dns.com/dns-query","https://dns.google/dns-query"]'
 );
 
 INSERT OR IGNORE INTO settings (id) VALUES (1);

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::proxy::{
-    persist_previous, proxy_string, CaptureGate, PreviousProxy, ProxyBackend, ProxyError, Result,
+    persist_previous, CaptureGate, PreviousProxy, ProxyBackend, ProxyError, Result,
 };
 use crate::bypass::LINUX_NO_PROXY;
 
@@ -210,7 +210,7 @@ impl ProxyBackend for LinuxProxy {
         LinuxProxy::current(self)
     }
 
-    fn apply(&self, port: u16, exclusions: &[String]) -> Result<()> {
+    fn apply(&self, server: &str, exclusions: &[String]) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
             let mut connected = self
@@ -229,18 +229,17 @@ impl ProxyBackend for LinuxProxy {
                 }
             }
 
-            let server = proxy_string(port);
-            set_env_var(HTTP_PROXY, &server);
-            set_env_var(HTTPS_PROXY, &server);
-            set_env_var(ALL_PROXY, &server);
+            set_env_var(HTTP_PROXY, server);
+            set_env_var(HTTPS_PROXY, server);
+            set_env_var(ALL_PROXY, server);
             set_env_var(NO_PROXY, &no_proxy_string(exclusions));
-            gsettings_manual(&server);
+            gsettings_manual(server);
             *connected = true;
             Ok(())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (port, exclusions);
+            let _ = (server, exclusions);
             Err(ProxyError::Unsupported)
         }
     }
@@ -392,7 +391,7 @@ mod tests {
         let path = dir.path().join("proxy_previous.json");
         let proxy = LinuxProxy::with_state_file(path.clone());
 
-        proxy.apply(1080, &["example.com".to_string()]).unwrap();
+        proxy.apply("127.0.0.1:1080", &["example.com".to_string()]).unwrap();
         assert_eq!(std::env::var(HTTP_PROXY).unwrap(), "127.0.0.1:1080");
         assert!(std::env::var(NO_PROXY).unwrap().contains("example.com"));
         assert!(path.exists());
@@ -432,7 +431,7 @@ mod tests {
             remove_env_var(name);
         }
         let proxy = LinuxProxy::new();
-        proxy.apply(1080, &[]).unwrap();
+        proxy.apply("127.0.0.1:1080", &[]).unwrap();
         proxy.restore(&PreviousProxy::Direct).unwrap();
         for name in PROXY_VARS {
             assert!(

@@ -41,6 +41,12 @@ pub(crate) mod test_support {
                         if reader.read_line(&mut request_line).is_err() {
                             continue;
                         }
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                                break;
+                            }
+                        }
                         if silent {
                             // Hold the connection open; client must time out.
                             thread::sleep(Duration::from_millis(600));
@@ -88,6 +94,15 @@ pub(crate) mod test_support {
                         let mut request_line = String::new();
                         if reader.read_line(&mut request_line).is_err() {
                             continue;
+                        }
+                        // Drain request headers; otherwise reqwest can still be
+                        // writing them when the response arrives and abort with
+                        // `request_failed` instead of reporting the status.
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() {
+                                break;
+                            }
                         }
                         thread::sleep(Duration::from_millis(5));
                         let response = format!("HTTP/1.1 {}\r\nContent-Length: 0\r\n\r\n", status_line);

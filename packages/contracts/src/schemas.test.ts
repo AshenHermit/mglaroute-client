@@ -202,6 +202,9 @@ describe("contract schemas", () => {
         localProxyPort: 10808,
         proxyExclusions: "[]",
         systemProxyEnabled: true,
+        connectionHost: "127.0.0.1",
+        remoteDnsEnabled: false,
+        remoteDnsServers: [],
       }).localProxyPort,
     ).toBe(10808);
 
@@ -227,6 +230,9 @@ describe("contract schemas", () => {
         localProxyPort: 10808,
         proxyExclusions: "[]",
         systemProxyEnabled: true,
+        connectionHost: "127.0.0.1",
+        remoteDnsEnabled: false,
+        remoteDnsServers: [],
       }).reconnectInstantOnFailedTest,
     ).toBe(true);
     expect(SettingsPatchSchema.parse({ reconnectInstantOnFailedTest: false })).toEqual({

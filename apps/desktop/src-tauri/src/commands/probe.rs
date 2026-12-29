@@ -1034,7 +1034,7 @@ mod tests {
     use crate::commands::{CoreHandle, CoreLauncher};
     use crate::probe::cycle::ProbeSample;
     use crate::core::snapshot::ConfigSnapshot;
-    use crate::platform::proxy::{InMemoryProxy, PreviousProxy};
+    use crate::platform::proxy::{proxy_string, InMemoryProxy, PreviousProxy};
     use crate::storage::migrate;
 
     struct FakeLauncher {
@@ -1198,7 +1198,7 @@ mod tests {
             .join(format!("xray-{profile_id}-{port}.json"));
         std::fs::write(&config_path, "{}").expect("write temp config");
         let mut runtime = state.inner.runtime.lock().await;
-        runtime.proxy.apply(port, &[]).expect("apply proxy");
+        runtime.proxy.apply(&proxy_string(port), &[]).expect("apply proxy");
         runtime.child = Some(Box::new(FakeHandle {
             stopped: stopped.clone(),
         }));

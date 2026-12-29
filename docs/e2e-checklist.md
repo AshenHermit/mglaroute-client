@@ -469,6 +469,21 @@ both must reach `user_version = 11` without losing existing profiles.
       server tags and blacklist state survive; no tag text, URL, credential or
       raw config appears in logs or notices.
 
+## Connection host, Remote DNS and inbound auth (manual)
+
+- [ ] In General settings set `Connection host` to `127.0.0.1` and connect.
+      Confirm the proxy is reachable only on loopback; with `0.0.0.0`, confirm
+      a LAN client can use `http://<LAN-IP>:<port>` only with the generated
+      per-profile auth credentials. Firewall must restrict LAN access.
+- [ ] `curl -x http://127.0.0.1:<port> https://example.com` without credentials
+      must be rejected; browser/OS apps using the system proxy still work.
+- [ ] Enable `Remote DNS` with the four default DoH servers, connect, toggle
+      settings while live (core swaps in place, proxy stays up), and verify a
+      DNS leak test shows DoH resolver IPs rather than the local resolver.
+      Disable it and confirm the config has no `dns` key or `dns-out`.
+- [ ] Refetch the subscription; per-profile inbound credentials survive and
+      never appear in settings UI, logs, notices or sidecars.
+
 ## Not covered by this checklist
 
 TUN on Windows, functional anti-DPI, Clash YAML / sing-box / v2ray JSON

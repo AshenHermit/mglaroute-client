@@ -32,6 +32,9 @@ const settings = {
   reconnectFailedTestThreshold: 2,
   reconnectRecoveryThreshold: 2,
   reconnectSwitchToleranceMs: 50,
+  connectionHost: "127.0.0.1" as const,
+  remoteDnsEnabled: false,
+  remoteDnsServers: ["https://doh.pub/dns-query"],
 };
 
 describe("SettingsForm", () => {
@@ -350,5 +353,53 @@ describe("SettingsForm", () => {
     const row = toggle.closest('[data-slot="setting-row"]');
     expect(row).toBeTruthy();
     expect(row?.contains(input)).toBe(true);
+  });
+
+  it("saves the connection host select through settings_update", async () => {
+    render(<SettingsForm />);
+
+    const select = (await screen.findByRole("combobox", {
+      name: /connection host/i,
+    })) as HTMLSelectElement;
+    expect(select.value).toBe("127.0.0.1");
+
+    fireEvent.change(select, { target: { value: "0.0.0.0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+
+    await waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "settings_update",
+        expect.objectContaining({ connectionHost: "0.0.0.0" }),
+      ),
+    );
+  });
+
+  it("splits and trims remote DNS servers on save", async () => {
+    mockedInvoke.mockImplementation(async (name, args) => {
+      if (name === "settings_update") {
+        return { ...settings, ...(args as Record<string, unknown>) } as never;
+      }
+      return settings as never;
+    });
+    render(<SettingsForm />);
+
+    const toggle = await screen.findByRole("switch", { name: /remote dns/i });
+    fireEvent.click(toggle);
+    const textarea = await screen.findByRole("textbox", { name: /doh servers/i });
+    await waitFor(() => expect((textarea as HTMLTextAreaElement).disabled).toBe(false));
+    fireEvent.change(textarea, {
+      target: { value: " https://dns.google/dns-query \n\nhttps://doh.pub/dns-query " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+
+    await waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "settings_update",
+        expect.objectContaining({
+          remoteDnsEnabled: true,
+          remoteDnsServers: ["https://dns.google/dns-query", "https://doh.pub/dns-query"],
+        }),
+      ),
+    );
   });
 });

@@ -42,7 +42,7 @@ pub trait ProxyBackend {
     /// Read the state that a subsequent `apply` will overwrite. The command
     /// layer captures this before connecting so `restore` can put it back.
     fn current(&self) -> Result<PreviousProxy>;
-    fn apply(&self, port: u16, exclusions: &[String]) -> Result<()>;
+    fn apply(&self, server: &str, exclusions: &[String]) -> Result<()>;
     fn restore(&self, previous: &PreviousProxy) -> Result<()>;
 }
 
@@ -152,13 +152,13 @@ impl ProxyBackend for InMemoryProxy {
         Ok(self.state())
     }
 
-    fn apply(&self, port: u16, exclusions: &[String]) -> Result<()> {
+    fn apply(&self, server: &str, exclusions: &[String]) -> Result<()> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *state = PreviousProxy::Manual {
-            server: proxy_string(port),
+            server: server.to_string(),
             override_list: override_string(exclusions),
         };
         Ok(())
@@ -269,7 +269,7 @@ mod tests {
         let backend = InMemoryProxy::new(original.clone());
 
         backend
-            .apply(10808, &["example.com".to_string()])
+            .apply(&proxy_string(10808), &["example.com".to_string()])
             .expect("apply");
         match backend.state() {
             PreviousProxy::Manual { server, override_list } => {
@@ -287,4 +287,5 @@ mod tests {
         backend.restore(&original).expect("restore");
         assert_eq!(backend.state(), original);
     }
+
 }

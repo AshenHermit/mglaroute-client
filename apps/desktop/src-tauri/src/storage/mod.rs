@@ -293,6 +293,55 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         )?;
     }
     tx.execute_batch("PRAGMA user_version = 12;")?;
+    let has_connection_host = if has_settings_table {
+        let mut stmt = tx.prepare("PRAGMA table_info(settings)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for name in columns {
+            if name? == "connection_host" {
+                found = true;
+                break;
+            }
+        }
+        found
+    } else {
+        false
+    };
+    if has_settings_table && !has_connection_host {
+        tx.execute_batch(
+            "ALTER TABLE settings ADD COLUMN connection_host TEXT NOT NULL DEFAULT '127.0.0.1';
+             ALTER TABLE settings ADD COLUMN remote_dns_enabled INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE settings ADD COLUMN remote_dns_servers TEXT NOT NULL DEFAULT '[]';",
+        )?;
+        let defaults = crate::storage::models::settings_defaults();
+        let servers = serde_json::to_string(&defaults.remote_dns_servers)
+            .unwrap_or_else(|_| "[]".to_string());
+        tx.execute(
+            "UPDATE settings SET remote_dns_servers = ?1",
+            rusqlite::params![servers],
+        )?;
+    }
+    let has_inbound_auth = if has_profiles_table {
+        let mut stmt = tx.prepare("PRAGMA table_info(profiles)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for name in columns {
+            if name? == "inbound_auth_id" {
+                found = true;
+                break;
+            }
+        }
+        found
+    } else {
+        false
+    };
+    if has_profiles_table && !has_inbound_auth {
+        tx.execute_batch(
+            "ALTER TABLE profiles ADD COLUMN inbound_auth_id TEXT;
+             ALTER TABLE profiles ADD COLUMN inbound_auth_password TEXT;",
+        )?;
+    }
+    tx.execute_batch("PRAGMA user_version = 13;")?;
     tx.execute_batch(include_str!("schema.sql"))?;
     // Seed the "RU blocked only" preset (inactive, direct catch-all) only on an
     // empty profiles table: existing users must never gain an auto-activated
@@ -335,7 +384,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let has_table: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_tags')",
@@ -376,7 +425,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let value: i64 = conn
             .query_row(
                 "SELECT test_concurrency FROM settings WHERE id = 1",
@@ -414,15 +463,84 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 12);
-        let value: i64 = conn
+        assert_eq!(version, 13);
+        let settings = super::repos::settings_repo::get(&conn).unwrap();
+        assert_eq!(settings.connection_host, "127.0.0.1");
+        assert!(!settings.remote_dns_enabled);
+        assert_eq!(
+            settings.remote_dns_servers,
+            vec![
+                "https://doh.pub/dns-query",
+                "https://dns.alidns.com/dns-query",
+                "https://cloudflare-dns.com/dns-query",
+                "https://dns.google/dns-query",
+            ]
+        );
+        migrate(&conn).unwrap();
+    }
+
+    #[test]
+    fn migrates_v12_connection_host_and_inbound_auth() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 12;
+             CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK (id = 1),
+               auto_refetch_enabled INTEGER NOT NULL DEFAULT 0,
+               refetch_interval_minutes INTEGER NOT NULL DEFAULT 15,
+               auto_test_enabled INTEGER NOT NULL DEFAULT 0,
+               test_interval_minutes INTEGER NOT NULL DEFAULT 15,
+               test_timeout_ms INTEGER NOT NULL DEFAULT 5000,
+               test_concurrency INTEGER NOT NULL DEFAULT 10,
+               auto_reconnect_enabled INTEGER NOT NULL DEFAULT 0,
+               reconnect_cooldown_seconds INTEGER NOT NULL DEFAULT 60,
+               reconnect_instant_on_failed_test INTEGER NOT NULL DEFAULT 0,
+               ping_url TEXT NOT NULL DEFAULT 'https://www.google.com/generate_204',
+               local_proxy_port INTEGER NOT NULL DEFAULT 10808,
+               proxy_exclusions TEXT NOT NULL DEFAULT '[]',
+               system_proxy_enabled INTEGER NOT NULL DEFAULT 1,
+               test_current_server_enabled INTEGER NOT NULL DEFAULT 0,
+               test_current_server_interval_seconds INTEGER NOT NULL DEFAULT 30,
+               service_probe_body_bytes INTEGER NOT NULL DEFAULT 32768,
+               service_success_status_codes TEXT NOT NULL DEFAULT '',
+               service_probe_deep_enabled INTEGER NOT NULL DEFAULT 1,
+               reconnect_failed_test_threshold INTEGER NOT NULL DEFAULT 2,
+               reconnect_recovery_threshold INTEGER NOT NULL DEFAULT 2,
+               reconnect_switch_tolerance_ms INTEGER NOT NULL DEFAULT 50);
+             INSERT INTO settings (id) VALUES (1);
+             CREATE TABLE profiles (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL,
+               server_id TEXT NOT NULL, link TEXT NOT NULL, raw_config TEXT NOT NULL DEFAULT '{}',
+               present INTEGER NOT NULL DEFAULT 1, blacklisted INTEGER NOT NULL DEFAULT 0,
+               sort_index INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO profiles (id, subscription_id, server_id, link)
+               VALUES ('p-1', 's-1', 'p-1', 'vless://x@y:443');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 13);
+        let settings = super::repos::settings_repo::get(&conn).unwrap();
+        assert_eq!(settings.connection_host, "127.0.0.1");
+        assert!(!settings.remote_dns_enabled);
+        assert_eq!(
+            settings.remote_dns_servers,
+            vec![
+                "https://doh.pub/dns-query",
+                "https://dns.alidns.com/dns-query",
+                "https://cloudflare-dns.com/dns-query",
+                "https://dns.google/dns-query",
+            ]
+        );
+        let auth: (Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT service_probe_body_bytes FROM settings WHERE id = 1",
+                "SELECT inbound_auth_id, inbound_auth_password FROM profiles WHERE id = 'p-1'",
                 [],
-                |r| r.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(value, 32768);
+        assert_eq!(auth, (None, None));
+        migrate(&conn).unwrap();
     }
 
     #[test]
@@ -449,7 +567,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let value: i64 = conn
             .query_row(
                 "SELECT reconnect_instant_on_failed_test FROM settings WHERE id = 1",
@@ -487,7 +605,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let settings = super::repos::settings_repo::get(&conn).unwrap();
         assert!(!settings.test_current_server_enabled);
         assert_eq!(settings.test_current_server_interval_seconds, 30);
@@ -545,7 +663,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let result = super::repos::profile_repo::list_service_results(&conn).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].latency_ms, None);
@@ -601,7 +719,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         let value: String = conn
             .query_row(
                 "SELECT service_success_status_codes FROM settings WHERE id = 1",
@@ -662,7 +780,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         assert_eq!(value, 1);
 
         migrate(&conn).unwrap();
@@ -719,7 +837,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
 
         let mut stmt = conn.prepare("PRAGMA table_info(routing_profiles)").unwrap();
         let columns: Vec<String> = stmt
@@ -767,7 +885,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
         assert!(super::routing_repo::get_profile(&conn, "rtp-1")
             .unwrap()
             .is_some());

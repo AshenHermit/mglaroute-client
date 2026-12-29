@@ -627,6 +627,9 @@ async fn probe_core_once(
         proxy_port: port,
         config_path: files.config_path.clone(),
         anti_dpi: None,
+        listen_host: "127.0.0.1".to_string(),
+        inbound_auth: None,
+        remote_dns: None,
     };
     // The reservation ends here so xray can bind the port. It covered config
     // preparation throughout, so a concurrent probe could not claim this port.

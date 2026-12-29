@@ -15,6 +15,12 @@ pub struct ConfigSnapshot {
     pub config_path: PathBuf,
     /// Reserved for the deferred anti-DPI service. Always `None` in MVP.
     pub anti_dpi: Option<()>,
+    /// Desktop mixed inbound listen host (`127.0.0.1` or `0.0.0.0`).
+    pub listen_host: String,
+    /// Optional per-profile inbound credentials `(username, password)`.
+    pub inbound_auth: Option<(String, String)>,
+    /// Optional remote DoH server list for desktop connection configs.
+    pub remote_dns: Option<Vec<String>>,
 }
 
 /// Build a snapshot from a profile, listen port and config directory.
@@ -22,6 +28,19 @@ pub struct ConfigSnapshot {
 /// The path is derived only from the profile identity, port and directory so
 /// repeated calls are value-equal (no timestamps, random ids or side effects).
 pub fn snapshot_for(profile: &Profile, port: u16, dir: &Path) -> ConfigSnapshot {
+    snapshot_for_connection(profile, port, dir, "0.0.0.0", None, None)
+}
+
+/// Build a desktop connection snapshot with listen host, inbound credentials
+/// and optional remote DNS servers. Probe callers keep using [`snapshot_for`].
+pub fn snapshot_for_connection(
+    profile: &Profile,
+    port: u16,
+    dir: &Path,
+    listen_host: &str,
+    inbound_auth: Option<(String, String)>,
+    remote_dns: Option<Vec<String>>,
+) -> ConfigSnapshot {
     let stem = if profile.id.is_empty() {
         &profile.server_id
     } else {
@@ -33,5 +52,8 @@ pub fn snapshot_for(profile: &Profile, port: u16, dir: &Path) -> ConfigSnapshot 
         proxy_port: port,
         config_path: dir.join(format!("xray-{stem}-{port}.json")),
         anti_dpi: None,
+        listen_host: listen_host.to_string(),
+        inbound_auth,
+        remote_dns: remote_dns.filter(|servers| !servers.is_empty()),
     }
 }

@@ -1,7 +1,7 @@
 use serde::Serialize;
 use tauri::State;
 
-use super::{AppState, CommandError};
+use super::{AppState, CommandError, ConnectionStatus};
 use crate::storage::models::Settings;
 use crate::storage::repos::settings_repo;
 
@@ -30,6 +30,9 @@ pub struct SettingsPayload {
     pub local_proxy_port: i64,
     pub proxy_exclusions: String,
     pub system_proxy_enabled: bool,
+    pub connection_host: String,
+    pub remote_dns_enabled: bool,
+    pub remote_dns_servers: Vec<String>,
 }
 
 impl From<Settings> for SettingsPayload {
@@ -56,6 +59,9 @@ impl From<Settings> for SettingsPayload {
             local_proxy_port: value.local_proxy_port,
             proxy_exclusions: value.proxy_exclusions,
             system_proxy_enabled: value.system_proxy_enabled,
+            connection_host: value.connection_host,
+            remote_dns_enabled: value.remote_dns_enabled,
+            remote_dns_servers: value.remote_dns_servers,
         }
     }
 }
@@ -99,8 +105,73 @@ pub async fn settings_update(
     local_proxy_port: Option<i64>,
     proxy_exclusions: Option<String>,
     system_proxy_enabled: Option<bool>,
+    connection_host: Option<String>,
+    remote_dns_enabled: Option<bool>,
+    remote_dns_servers: Option<Vec<String>>,
+) -> Result<SettingsPayload, CommandError> {
+    settings_update_impl(
+        &state,
+        auto_refetch_enabled,
+        refetch_interval_minutes,
+        auto_test_enabled,
+        test_interval_minutes,
+        test_current_server_enabled,
+        test_current_server_interval_seconds,
+        test_timeout_ms,
+        service_probe_body_bytes,
+        service_success_status_codes,
+        service_deep_probe_enabled,
+        test_concurrency,
+        auto_reconnect_enabled,
+        reconnect_cooldown_seconds,
+        reconnect_instant_on_failed_test,
+        reconnect_failed_test_threshold,
+        reconnect_recovery_threshold,
+        reconnect_switch_tolerance_ms,
+        ping_url,
+        local_proxy_port,
+        proxy_exclusions,
+        system_proxy_enabled,
+        connection_host,
+        remote_dns_enabled,
+        remote_dns_servers,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settings_update_impl(
+    state: &AppState,
+    auto_refetch_enabled: Option<bool>,
+    refetch_interval_minutes: Option<i64>,
+    auto_test_enabled: Option<bool>,
+    test_interval_minutes: Option<i64>,
+    test_current_server_enabled: Option<bool>,
+    test_current_server_interval_seconds: Option<i64>,
+    test_timeout_ms: Option<i64>,
+    service_probe_body_bytes: Option<i64>,
+    service_success_status_codes: Option<String>,
+    service_deep_probe_enabled: Option<bool>,
+    test_concurrency: Option<i64>,
+    auto_reconnect_enabled: Option<bool>,
+    reconnect_cooldown_seconds: Option<i64>,
+    reconnect_instant_on_failed_test: Option<bool>,
+    reconnect_failed_test_threshold: Option<i64>,
+    reconnect_recovery_threshold: Option<i64>,
+    reconnect_switch_tolerance_ms: Option<i64>,
+    ping_url: Option<String>,
+    local_proxy_port: Option<i64>,
+    proxy_exclusions: Option<String>,
+    system_proxy_enabled: Option<bool>,
+    connection_host: Option<String>,
+    remote_dns_enabled: Option<bool>,
+    remote_dns_servers: Option<Vec<String>>,
 ) -> Result<SettingsPayload, CommandError> {
     let _permit = state.permit()?;
+    let previous_settings = {
+        let conn = state.inner.conn.lock().await;
+        settings_repo::get(&conn)?
+    };
 
     for value in [
         refetch_interval_minutes,
@@ -123,9 +194,13 @@ pub async fn settings_update(
     if local_proxy_port.is_some_and(|port| !(1..=65535).contains(&port)) {
         return Err(CommandError::InvalidInput);
     }
+    validate_connection_host(connection_host.as_deref())?;
+    validate_remote_dns_servers(remote_dns_servers.as_deref())?;
 
-    let conn = state.inner.conn.lock().await;
-    let mut value = settings_repo::get(&conn)?;
+    let mut value = {
+        let conn = state.inner.conn.lock().await;
+        settings_repo::get(&conn)?
+    };
     let was_current_server_testing = value.test_current_server_enabled;
     if let Some(input) = auto_refetch_enabled {
         value.auto_refetch_enabled = input;
@@ -190,7 +265,19 @@ pub async fn settings_update(
     if let Some(input) = system_proxy_enabled {
         value.system_proxy_enabled = input;
     }
-    settings_repo::update(&conn, &value)?;
+    if let Some(input) = connection_host {
+        value.connection_host = input;
+    }
+    if let Some(input) = remote_dns_enabled {
+        value.remote_dns_enabled = input;
+    }
+    if let Some(input) = remote_dns_servers {
+        value.remote_dns_servers = input;
+    }
+    {
+        let conn = state.inner.conn.lock().await;
+        settings_repo::update(&conn, &value)?;
+    }
     state.reset_sample_streak();
     if !was_current_server_testing && value.test_current_server_enabled {
         state.reset_current_server_schedule();
@@ -199,7 +286,116 @@ pub async fn settings_update(
         // the current domain's own cancel, independent of the mass cycle.
         state.cancel_current_probe();
     }
+    let connection_affecting_change = previous_settings.connection_host != value.connection_host
+        || previous_settings.remote_dns_enabled != value.remote_dns_enabled
+        || previous_settings.remote_dns_servers != value.remote_dns_servers;
+    if connection_affecting_change && !state.inner.android {
+        let _connection_permit = state.connection_permit()?;
+        // Re-read the live profile after taking the connection permit: a
+        // reconnect may have switched servers between the start of this update
+        // and here.
+        let live_profile_id = {
+            let runtime = state.inner.runtime.lock().await;
+            matches!(
+                runtime.connection.status,
+                ConnectionStatus::Connected | ConnectionStatus::Connecting
+            )
+            .then(|| runtime.connection.profile_id.clone())
+            .flatten()
+        };
+        if let Some(profile_id) = live_profile_id {
+            // Snapshot the live runtime before the swap so a failure can restore
+            // the exact child, config, relay and proxy ownership.
+            let live_runtime = {
+                let mut runtime = state.inner.runtime.lock().await;
+                let child = runtime.child.take();
+                let relay = runtime.auth_relay.take();
+                let previous = runtime.previous.take();
+                let config_path = runtime.config_path.take();
+                let connection = runtime.connection.clone();
+                (child, relay, previous, config_path, connection)
+            };
+            if let Err(error) =
+                crate::commands::connection::connect_impl(&state, Some(profile_id.clone())).await
+            {
+                // Roll back SQLite, then restore the exact live runtime so the
+                // old core, relay and proxy ownership survive a failed swap.
+                {
+                    let conn = state.inner.conn.lock().await;
+                    if settings_repo::update(&conn, &previous_settings).is_err() {
+                        return Err(CommandError::Storage);
+                    }
+                }
+                {
+                    let mut runtime = state.inner.runtime.lock().await;
+                    let (child, relay, previous, config_path, connection) = live_runtime;
+                    if child.is_none() {
+                        return Err(error);
+                    }
+                    runtime.child = child;
+                    runtime.auth_relay = relay;
+                    runtime.previous = previous;
+                    runtime.config_path = config_path;
+                    runtime.connection = connection.clone();
+                    crate::commands::shared::emit_connection(&connection);
+                }
+                return Err(error);
+            }
+            // Swap succeeded: stop the replaced core and relay and remove its
+            // temp config so no orphaned xray process survives the swap.
+            let (mut old_child, old_relay, _, old_config, _) = live_runtime;
+            drop(old_relay);
+            crate::commands::shared::stop_child(&mut old_child);
+            crate::commands::shared::remove_config(&old_config);
+        }
+    }
     Ok(value.into())
+}
+
+fn validate_connection_host(input: Option<&str>) -> Result<(), CommandError> {
+    if let Some(host) = input {
+        if host != "127.0.0.1" && host != "0.0.0.0" {
+            return Err(CommandError::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+fn validate_remote_dns_servers(input: Option<&[String]>) -> Result<(), CommandError> {
+    let Some(servers) = input else {
+        return Ok(());
+    };
+    if servers.is_empty() {
+        return Err(CommandError::InvalidInput);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for server in servers {
+        let Some(rest) = server.strip_prefix("https://") else {
+            return Err(CommandError::InvalidInput);
+        };
+        if rest.is_empty()
+            || rest.starts_with('/')
+            || rest.contains('@')
+            || rest.contains('?')
+            || rest.contains('#')
+            || rest.contains(char::is_whitespace)
+        {
+            return Err(CommandError::InvalidInput);
+        }
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if host.is_empty() || path.is_empty() || host.contains(':') && host.matches(':').count() > 1 {
+            return Err(CommandError::InvalidInput);
+        }
+        if let Some((_, port)) = host.rsplit_once(':') {
+            if port.is_empty() || port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+                return Err(CommandError::InvalidInput);
+            }
+        }
+        if !seen.insert(server.as_str()) {
+            return Err(CommandError::InvalidInput);
+        }
+    }
+    Ok(())
 }
 
 fn validate_hysteresis_settings(
@@ -315,6 +511,39 @@ mod tests {
         assert!(actual.contains("reconnectFailedTestThreshold"));
         assert!(actual.contains("reconnectRecoveryThreshold"));
         assert!(actual.contains("reconnectSwitchToleranceMs"));
+    }
+
+    #[test]
+    fn validates_connection_host_and_remote_dns_servers() {
+        use super::{validate_connection_host, validate_remote_dns_servers};
+        use crate::commands::CommandError;
+        assert!(validate_connection_host(Some("127.0.0.1")).is_ok());
+        assert!(validate_connection_host(Some("0.0.0.0")).is_ok());
+        for bad in ["localhost", "::", "192.168.0.1", ""] {
+            assert_eq!(
+                validate_connection_host(Some(bad)),
+                Err(CommandError::InvalidInput)
+            );
+        }
+        assert!(validate_remote_dns_servers(Some(&[
+            "https://doh.pub/dns-query".to_string(),
+            "https://dns.google/dns-query".to_string(),
+        ]))
+        .is_ok());
+        for bad in [
+            vec!["http://dns.google/dns-query".to_string()],
+            vec!["https://dns.google/dns-query?x=1".to_string()],
+            vec!["https://user:pw@dns.google/dns-query".to_string()],
+            vec!["https://dns.google/dns-query#frag".to_string()],
+            vec!["8.8.8.8".to_string()],
+            vec!["https://".to_string()],
+            vec![],
+        ] {
+            assert_eq!(
+                validate_remote_dns_servers(Some(&bad)),
+                Err(CommandError::InvalidInput)
+            );
+        }
     }
 
     #[test]

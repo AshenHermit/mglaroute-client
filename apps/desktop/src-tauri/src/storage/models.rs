@@ -25,6 +25,9 @@ pub struct SettingsDefaults {
     pub local_proxy_port: i64,
     pub proxy_exclusions: String,
     pub system_proxy_enabled: bool,
+    pub connection_host: String,
+    pub remote_dns_enabled: bool,
+    pub remote_dns_servers: Vec<String>,
 }
 
 /// Parse defaults from the embedded file. Operator edits one JSON file to change
@@ -84,6 +87,8 @@ pub struct Profile {
     pub raw_config: String,
     pub present: bool,
     pub blacklisted: bool,
+    pub inbound_auth_id: Option<String>,
+    pub inbound_auth_password: Option<String>,
     pub tags: Vec<String>,
     pub latency_ms: Option<i64>,
     pub reachable: bool,
@@ -108,6 +113,8 @@ impl Default for Profile {
             raw_config: "{}".to_string(),
             present: true,
             blacklisted: false,
+            inbound_auth_id: None,
+            inbound_auth_password: None,
             tags: Vec::new(),
             latency_ms: None,
             reachable: false,
@@ -200,6 +207,9 @@ pub struct Settings {
     pub local_proxy_port: i64,
     pub proxy_exclusions: String,
     pub system_proxy_enabled: bool,
+    pub connection_host: String,
+    pub remote_dns_enabled: bool,
+    pub remote_dns_servers: Vec<String>,
 }
 
 impl Default for Settings {
@@ -227,6 +237,9 @@ impl Default for Settings {
             local_proxy_port: d.local_proxy_port,
             proxy_exclusions: d.proxy_exclusions,
             system_proxy_enabled: d.system_proxy_enabled,
+            connection_host: d.connection_host,
+            remote_dns_enabled: d.remote_dns_enabled,
+            remote_dns_servers: d.remote_dns_servers,
         }
     }
 }

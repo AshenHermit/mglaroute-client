@@ -142,6 +142,17 @@ export const SettingsSchema = z.object({
   localProxyPort: z.number().int(),
   proxyExclusions: z.string(),
   systemProxyEnabled: z.boolean(),
+  connectionHost: z.enum(["127.0.0.1", "0.0.0.0"]),
+  remoteDnsEnabled: z.boolean(),
+  remoteDnsServers: z.array(
+    z.string().url().refine((v) => {
+      if (!v.startsWith("https://")) return false;
+      const rest = v.slice("https://".length);
+      if (!rest || rest.startsWith("/") || /[?#@\s]/.test(rest)) return false;
+      const [host, ...path] = rest.split("/");
+      return Boolean(host) && path.length > 0 && path.join("/").length > 0;
+    }),
+  ),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 
@@ -172,6 +183,9 @@ export const DEFAULT_SETTINGS: Settings = {
   localProxyPort: defaults.local_proxy_port,
   proxyExclusions: defaults.proxy_exclusions,
   systemProxyEnabled: defaults.system_proxy_enabled,
+  connectionHost: defaults.connection_host === "0.0.0.0" ? "0.0.0.0" : "127.0.0.1",
+  remoteDnsEnabled: defaults.remote_dns_enabled,
+  remoteDnsServers: defaults.remote_dns_servers,
 };
 
 // Patch parsing must stay exact: no defaults added to untouched fields.
