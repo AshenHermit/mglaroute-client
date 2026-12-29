@@ -575,18 +575,7 @@ docs/superpowers/specs/   design docs
   whole-body base64 (standard + URL-safe) → plain lines. MVP URI schemes:
   `vmess://` (legacy base64 JSON), `vless://`, `ss://` (SIP002 + legacy), `trojan://`.
   Bad lines skipped and counted. Dedup by exact link. `server_id` = stable hash of link.
-- Real delay follows v2rayN probe shape, then aggregates: temporary xray core, `mixed` inbound on free loopback port,
-  2 HTTP GETs to ping URL (default `https://www.google.com/generate_204`) through explicit
-  loopback proxy. Final delay = median over positive ping samples plus one aggregate
-  latency per enabled reachable service profile; failed ping attempts and failed/timeout
-  service outcomes are excluded, even counts use integer floor-average (`u64`, no floats),
-  and no positive ping yields `None` regardless of passing services. Failed/timeout services
-  still make the server unreachable. UI labels stay `Delay`/`Latency`; no contract field,
-  sample-array column or migration is added — legacy `profiles.latency_ms` values remain
-  final until the next probe. Service URL check = 2xx on **all** URLs of a profile,
-  through same proxy session; no OS-proxy fallback. Probe is a **parallel mixed** run:
-  one temporary core per server via `buffer_unordered(test_concurrency)`, independent
-  of the live connection (running a test never touches system proxy or the working core).
+- Rational staged testing strategy: one temporary xray core per server (`mixed` inbound on free loopback port), kept alive across three sequential stages driven by `ProbeTransport`/`ProbeSession`: stage 1 = status-only GET to `ping_url` (default `https://www.google.com/generate_204`), stage 2 = second status-only GET ~100 ms later, stage 3 = deep-probe checks of every enabled service profile. Both ping GETs use `ping_once` (status-only, per-request `testTimeoutMs`, 2xx required — a non-2xx ping response now fails the stage), so no full body is read. Stage-1 failure short-circuits to a `failed` sample with `latency_ms: None` and every enabled service synthesized as `not_tested`; stage-2 failure keeps the stage-1 positive sample and also skips stage 3. Final delay = median over positive ping samples plus one aggregate latency per enabled reachable service profile; failed ping attempts and failed/timeout service outcomes are excluded, even counts use integer floor-average (`u64`, no floats), and no positive ping yields `None` regardless of passing services. Failed/timeout services still make the server unreachable. UI labels stay `Delay`/`Latency`; no contract field, sample-array column or migration is added — legacy `profiles.latency_ms` values remain final until the next probe. Service URL check = 2xx on **all** URLs of a profile, through the same proxy session; no OS-proxy fallback. Every individual ping and deep-probe check has its own `testTimeoutMs` budget, so N stalled checks take ~N*T worst-case rather than one shared cycle budget. Probe is a **parallel mixed** run: batches of `test_concurrency` profiles via `buffer_unordered(test_concurrency)`, each batch running all three stages on its own live cores (at most `test_concurrency` cores at once, no permit deadlock), independent of the live connection (running a test never touches system proxy or the working core). Cancellation stops live sessions and removes config/PID sidecars.
 - `test_concurrency` (settings/contract) defaults to `10` (v2rayN
   `MixedConcurrencyCount`), clamped `1..=20`; stored in `settings.test_concurrency`
   behind `PRAGMA user_version = 2` (v1 → v2 `ALTER TABLE` migration).

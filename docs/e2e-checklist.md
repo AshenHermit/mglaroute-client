@@ -484,6 +484,26 @@ both must reach `user_version = 11` without losing existing profiles.
 - [ ] Refetch the subscription; per-profile inbound credentials survive and
       never appear in settings UI, logs, notices or sidecars.
 
+## Rational staged testing and per-check timeout (manual)
+
+- [ ] With `Test timeout (ms)` default, click **Run test** on a server whose
+      `ping_url` is unreachable or returns a non-2xx status. Expected: stage 1
+      fails immediately, no second GET and no service requests are issued for
+      that server; its row becomes `failed` with `not_tested` for every active
+      service profile.
+- [ ] With a reachable `ping_url` but a failing stage-2 GET, expected: stage-1
+      delay is kept in the row and terminal event, all active services are
+      `not_tested`, no service requests are issued, and core/sidecars are
+      cleaned up.
+- [ ] Set `Test timeout (ms)` to `500` with 3+ active service profiles where
+      one check stalls (or its body stalls mid-read). Expected: each stalled
+      check fails at ~500 ms, not `N * 500 ms` or `2 * 500 ms`; passing checks
+      still complete and the row shows exact per-service results.
+- [ ] Click **Stop test** during the first wave (stage 1/2) and during the
+      final wave (stage 3). Expected: no new cores start, in-flight sessions
+      stop, config/PID sidecars are removed from temp, and partial results stay
+      visible without re-sorting.
+
 ## Not covered by this checklist
 
 TUN on Windows, functional anti-DPI, Clash YAML / sing-box / v2ray JSON

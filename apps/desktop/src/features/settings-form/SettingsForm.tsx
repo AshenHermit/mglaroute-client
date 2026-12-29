@@ -329,7 +329,7 @@ export function SettingsForm() {
             </SettingRow>
             <SettingRow
               title="Test timeout (ms)"
-              description="Maximum time for each delay or service check."
+              description="Maximum time for each individual ping or deep-probe check."
               htmlFor={slug("Test timeout (ms)")}
             >
               <NumberInput
