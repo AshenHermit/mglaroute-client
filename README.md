@@ -21,6 +21,35 @@ Release + in-app updater pass implemented: signed NSIS installer via
 `Updates` settings tab with Install / Open release page actions. Design (status
 `accepted`): `docs/superpowers/specs/2026-11-26-release-updater-design.md`.
 
+## Windows Defender false positives (WinDivert)
+
+The Windows build bundles the anti-DPI engine (zapret `winws2.exe` with the
+WinDivert driver `WinDivert64.sys` / `WinDivert.dll`). Multiple antivirus
+engines flag WinDivert as a risk tool or malware (for example Avast/AVG
+`Win64:MalwareX-gen [Misc]`, Kaspersky
+`Not-a-virus:HEUR:RiskTool.Multi.WinDivert.gen`, Antiy-AVL
+`RiskWare[RiskTool]/Multi.WinDivert`, Microsoft `Trojan:Win32/Wacatac.B!ml`,
+TrendMicro `Trojan.Win32.WINDIVERT.TL0101H526ZW`) and Defender may quarantine
+`mglroute-client.exe`, the Start Menu shortcut and the uninstall registry key as
+a side effect. This is a false positive on the bundled WinDivert driver, not
+malware and not a missing code signature — WinDivert is a legitimate packet
+driver used by many network tools.
+
+![VirusTotal report for mglaroute_0.2.11_x64-setup.exe: 13/65 vendors flag the WinDivert driver](docs/assets/virustotal-windivert.png)
+
+If Defender blocks the client:
+1. Open Windows Security → Virus & threat protection → Protection history and
+   allow the flagged item (`WinDivert64.sys`, `mglroute-client.exe`), or add an
+   exclusion for the install folder.
+2. Re-run the installer if files were quarantined.
+3. If the system proxy was left enabled after quarantine, check
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+   (`ProxyEnable`, `ProxyServer`, `ProxyOverride`, `AutoConfigURL`) and restore
+   your previous settings.
+
+Anti-DPI is currently a disabled stub in the UI; the driver files are still
+packaged as resources and can trigger the detection.
+
 ## Stack
 
 - pnpm workspace + Nx, Node 22+
