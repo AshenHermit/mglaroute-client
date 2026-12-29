@@ -471,4 +471,35 @@ mod tests {
         assert_eq!(ok.message, None);
         assert!(ok.latency_ms.is_some());
     }
+
+    #[tokio::test]
+    async fn service_check_timeout_is_per_url_not_aggregate() {
+        let proxy = spawn_mock_proxy(&[], true);
+        let entries = urls(&["/a", "/b", "/c"]);
+        let started = std::time::Instant::now();
+        let outcome =
+            check_service_profile(&entries, &proxy, Duration::from_millis(150)).await;
+        assert!(!outcome.reachable);
+        assert_eq!(outcome.failure_code, Some("timeout"));
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "per-check timeout must fail at ~150 ms, not 3 * 150 ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_check_slow_body_read_stops_at_timeout() {
+        let proxy = spawn_body_proxy("short", true).await;
+        let entries = vec![resolved(
+            "http://service.example/ok".to_string(),
+            32768,
+            &[],
+        )];
+        let started = std::time::Instant::now();
+        let outcome =
+            check_service_profile(&entries, &proxy, Duration::from_millis(150)).await;
+        assert!(!outcome.reachable);
+        assert_eq!(outcome.failure_code, Some("timeout"));
+        assert!(started.elapsed() < Duration::from_millis(600));
+    }
 }
