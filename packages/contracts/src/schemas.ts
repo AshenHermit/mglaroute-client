@@ -144,7 +144,15 @@ export const SettingsSchema = z.object({
   systemProxyEnabled: z.boolean(),
   connectionHost: z.enum(["127.0.0.1", "0.0.0.0"]),
   remoteDnsEnabled: z.boolean(),
-  remoteDnsServers: z.array(z.string().url().refine((v) => v.startsWith("https://"))),
+  remoteDnsServers: z.array(
+    z.string().url().refine((v) => {
+      if (!v.startsWith("https://")) return false;
+      const rest = v.slice("https://".length);
+      if (!rest || rest.startsWith("/") || /[?#@\s]/.test(rest)) return false;
+      const [host, ...path] = rest.split("/");
+      return Boolean(host) && path.length > 0 && path.join("/").length > 0;
+    }),
+  ),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

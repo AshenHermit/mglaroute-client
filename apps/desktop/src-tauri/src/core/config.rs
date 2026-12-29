@@ -24,6 +24,8 @@ pub enum ConfigError {
         protocol: &'static str,
         field: &'static str,
     },
+    #[error("desktop inbound auth missing")]
+    MissingInboundAuth,
 }
 
 pub type Result<T> = std::result::Result<T, ConfigError>;
@@ -352,11 +354,9 @@ fn mixed_inbound_with_auth(
     tag: &str,
     port: u16,
     listen: &str,
-    auth: Option<&(String, String)>,
+    auth: &(String, String),
 ) -> Value {
-    let Some((username, password)) = auth else {
-        return mixed_inbound(tag, port, listen);
-    };
+    let (username, password) = auth;
     json!({
         "tag": tag,
         "listen": listen,
@@ -534,7 +534,7 @@ pub fn build_connection_config_with_catch_all<'a>(
                 "proxy-in",
                 snapshot.proxy_port,
                 &snapshot.listen_host,
-                snapshot.inbound_auth.as_ref(),
+                snapshot.inbound_auth.as_ref().ok_or(ConfigError::MissingInboundAuth)?,
             ),
             "proxy-in",
             None,
@@ -648,7 +648,11 @@ pub fn build_connection_config_with_catch_all<'a>(
         }));
     }
     if desktop_dns.is_some() {
-        outbounds.push(json!({"tag": "dns-out", "protocol": "dns"}));
+        outbounds.push(json!({
+            "tag": "dns-out",
+            "protocol": "dns",
+            "settings": {"rules": [{"action": "hijack"}]},
+        }));
     }
     if needs_block {
         outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
@@ -687,8 +691,14 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::core::snapshot::snapshot_for;
+    use crate::core::snapshot::{snapshot_for, snapshot_for_connection};
     use crate::storage::models::RoutingRule;
+
+    fn desktop_snapshot(profile: &Profile, port: u16) -> crate::core::snapshot::ConfigSnapshot {
+        let mut snapshot = snapshot_for(profile, port, Path::new("C:/tmp/xray"));
+        snapshot.inbound_auth = Some(("test-user".to_string(), "test-pass".to_string()));
+        snapshot
+    }
 
     fn vless_profile(id: &str, port: u16) -> Profile {
         Profile {
@@ -819,7 +829,7 @@ mod tests {
     #[test]
     fn connection_config_shape() {
         let profile = vless_profile("a", 443);
-        let snapshot = snapshot_for(&profile, 10808, Path::new("C:/tmp/xray"));
+        let snapshot = desktop_snapshot(&profile, 10808);
         let config = build_connection_config(&snapshot, &["example.com".to_string()], &[], None)
             .expect("connection config");
 
@@ -861,7 +871,7 @@ mod tests {
     fn connection_config_bypasses_private_networks() {
         let profile = vless_profile("a", 443);
         let config = build_connection_config(
-            &snapshot_for(&profile, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&profile, 10808),
             &[],
             &[],
             None,
@@ -915,7 +925,7 @@ mod tests {
 
     fn proxy_outbound(profile: &Profile) -> Value {
         let config = build_connection_config(
-            &snapshot_for(profile, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(profile, 10808),
             &[],
             &[],
             None,
@@ -950,7 +960,7 @@ mod tests {
     fn raw_config_merged_into_outbound() {
         let profile = vless_profile("u", 443);
         let config = build_connection_config(
-            &snapshot_for(&profile, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&profile, 10808),
             &[],
             &[],
             None,
@@ -980,7 +990,7 @@ mod tests {
             ..vless_profile("reality-uuid", 443)
         };
         let config = build_connection_config(
-            &snapshot_for(&reality, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&reality, 10808),
             &[],
             &[],
             None,
@@ -999,7 +1009,7 @@ mod tests {
         );
 
         let config = build_connection_config(
-            &snapshot_for(&vmess_profile(), 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&vmess_profile(), 10808),
             &[],
             &[],
             None,
@@ -1018,7 +1028,7 @@ mod tests {
             ..vless_profile("x", 443)
         };
         assert!(build_connection_config(
-            &snapshot_for(&profile, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&profile, 10808),
             &[],
             &[],
             None,
@@ -1042,7 +1052,7 @@ mod tests {
     fn config_for_rules(rules: &[RoutingRule]) -> Value {
         let profile = vless_profile("a", 443);
         build_connection_config(
-            &snapshot_for(&profile, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&profile, 10808),
             &["excluded.example".to_string()],
             rules,
             None,
@@ -1065,7 +1075,7 @@ mod tests {
             rule("direct", &["geosite:ru-available-only-inside"], &[], true, 1),
         ];
         let config = build_connection_config_with_catch_all(
-            &snapshot_for(&profile, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&profile, 10808),
             &["excluded.example".to_string()],
             &rules,
             None,
@@ -1093,7 +1103,7 @@ mod tests {
     fn build_connection_config_unknown_catch_all_falls_back_to_proxy() {
         let profile = vless_profile("a", 443);
         let config = build_connection_config_with_catch_all(
-            &snapshot_for(&profile, 10808, Path::new("C:/tmp/xray")),
+            &desktop_snapshot(&profile, 10808),
             &[],
             &[],
             None,
@@ -1188,7 +1198,7 @@ mod tests {
     fn build_connection_config_preserves_geo_prefixes_and_sets_asset_env() {
         let rule = rule("direct", &["geosite:private"], &["geoip:private"], true, 0);
         let profile = vless_profile("a", 443);
-        let snapshot = snapshot_for(&profile, 10808, Path::new("C:/tmp/xray"));
+        let snapshot = desktop_snapshot(&profile, 10808);
 
         let with_env = build_connection_config(
             &snapshot,
@@ -1261,7 +1271,7 @@ mod tests {
 
     fn android_config(rules: &[RoutingRule]) -> Value {
         let profile = vless_profile("a", 443);
-        let snapshot = snapshot_for(&profile, 10808, Path::new("C:/tmp/xray"));
+        let snapshot = desktop_snapshot(&profile, 10808);
         let dns = android_dns();
         build_connection_config_for(
             &snapshot,
@@ -1356,7 +1366,7 @@ mod tests {
             .find(|outbound| outbound["tag"] == "dns-out")
             .expect("dns-out outbound");
         assert_eq!(dns_out["protocol"], "dns");
-        assert!(dns_out["settings"].is_object());
+        assert_eq!(dns_out["settings"]["rules"], serde_json::Value::Null);
 
         let catch_all = rules_of(&config)
             .last()
@@ -1408,7 +1418,8 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|o| o["tag"] == "dns-out" && o["protocol"] == "dns"));
+            .any(|o| o["tag"] == "dns-out" && o["protocol"] == "dns"
+                && o["settings"]["rules"][0]["action"] == "hijack"));
         let rules = config["routing"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| r["outboundTag"] == "direct"
             && r["domain"].as_array().is_some_and(|d| d[0] == "full:doh.pub")));
@@ -1449,7 +1460,8 @@ mod tests {
             .as_array()
             .expect("outbounds")
             .iter()
-            .any(|o| o["tag"] == "dns-out" && o["protocol"] == "dns"));
+            .any(|o| o["tag"] == "dns-out" && o["protocol"] == "dns"
+                && o["settings"]["rules"][0]["action"] == "hijack"));
         let expected_hosts = [
             "full:doh.pub",
             "full:dns.alidns.com",
@@ -1471,9 +1483,9 @@ mod tests {
         // Golden string recorded before Android platform support. serde_json's
         // default Map is a BTreeMap, so keys are sorted deterministically.
         let profile = vless_profile("a", 443);
-        let snapshot = snapshot_for(&profile, 10808, Path::new("C:/tmp/xray"));
+        let snapshot = desktop_snapshot(&profile, 10808);
         let config = build_connection_config(&snapshot, &[], &[], None).expect("config");
-        let expected = r#"{"inbounds":[{"listen":"0.0.0.0","noauth":true,"port":10808,"protocol":"mixed","settings":{"auth":"noauth","noauth":true,"udp":true},"sniffing":{"enabled":false},"tag":"proxy-in"}],"log":{"loglevel":"warning"},"outbounds":[{"mux":{"enabled":false},"protocol":"vless","settings":{"address":"node.example.com","encryption":"none","flow":"","id":"a","level":0,"port":443},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"tls.example.com"},"wsSettings":{"headers":{"Host":"h.example.com"},"path":"/p"}},"tag":"proxy-out"},{"protocol":"freedom","settings":{},"tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"direct","type":"field"},{"inboundTag":["proxy-in"],"outboundTag":"proxy-out","type":"field"}]}}"#;
+        let expected = r#"{"inbounds":[{"listen":"0.0.0.0","noauth":false,"port":10808,"protocol":"mixed","settings":{"accounts":{"test-user":"test-pass"},"auth":"password","noauth":false,"udp":false},"sniffing":{"enabled":false},"tag":"proxy-in"}],"log":{"loglevel":"warning"},"outbounds":[{"mux":{"enabled":false},"protocol":"vless","settings":{"address":"node.example.com","encryption":"none","flow":"","id":"a","level":0,"port":443},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"tls.example.com"},"wsSettings":{"headers":{"Host":"h.example.com"},"path":"/p"}},"tag":"proxy-out"},{"protocol":"freedom","settings":{},"tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"direct","type":"field"},{"inboundTag":["proxy-in"],"outboundTag":"proxy-out","type":"field"}]}}"#;
         assert_eq!(serde_json::to_string(&config).expect("serialize"), expected);
         assert!(config.get("dns").is_none(), "desktop config must have no dns key");
     }

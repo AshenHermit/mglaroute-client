@@ -82,7 +82,6 @@ fn clamp_service_probe_body_bytes(input: i64) -> i64 {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub async fn settings_update(
     state: State<'_, AppState>,
     auto_refetch_enabled: Option<bool>,
@@ -169,17 +168,9 @@ pub(crate) async fn settings_update_impl(
     remote_dns_servers: Option<Vec<String>>,
 ) -> Result<SettingsPayload, CommandError> {
     let _permit = state.permit()?;
-
-    let (previous_settings, live_profile_id) = {
+    let previous_settings = {
         let conn = state.inner.conn.lock().await;
-        let runtime = state.inner.runtime.lock().await;
-        let profile_id = matches!(
-            runtime.connection.status,
-            ConnectionStatus::Connected | ConnectionStatus::Connecting
-        )
-        .then(|| runtime.connection.profile_id.clone())
-        .flatten();
-        (settings_repo::get(&conn)?, profile_id)
+        settings_repo::get(&conn)?
     };
 
     for value in [
@@ -299,15 +290,63 @@ pub(crate) async fn settings_update_impl(
         || previous_settings.remote_dns_enabled != value.remote_dns_enabled
         || previous_settings.remote_dns_servers != value.remote_dns_servers;
     if connection_affecting_change && !state.inner.android {
+        let _connection_permit = state.connection_permit()?;
+        // Re-read the live profile after taking the connection permit: a
+        // reconnect may have switched servers between the start of this update
+        // and here.
+        let live_profile_id = {
+            let runtime = state.inner.runtime.lock().await;
+            matches!(
+                runtime.connection.status,
+                ConnectionStatus::Connected | ConnectionStatus::Connecting
+            )
+            .then(|| runtime.connection.profile_id.clone())
+            .flatten()
+        };
         if let Some(profile_id) = live_profile_id {
-            let _connection_permit = state.connection_permit()?;
+            // Snapshot the live runtime before the swap so a failure can restore
+            // the exact child, config, relay and proxy ownership.
+            let live_runtime = {
+                let mut runtime = state.inner.runtime.lock().await;
+                let child = runtime.child.take();
+                let relay = runtime.auth_relay.take();
+                let previous = runtime.previous.take();
+                let config_path = runtime.config_path.take();
+                let connection = runtime.connection.clone();
+                (child, relay, previous, config_path, connection)
+            };
             if let Err(error) =
-                crate::commands::connection::connect_impl(&state, Some(profile_id)).await
+                crate::commands::connection::connect_impl(&state, Some(profile_id.clone())).await
             {
-                let conn = state.inner.conn.lock().await;
-                let restored = settings_repo::update(&conn, &previous_settings);
-                return Err(if restored.is_ok() { error } else { CommandError::Storage });
+                // Roll back SQLite, then restore the exact live runtime so the
+                // old core, relay and proxy ownership survive a failed swap.
+                {
+                    let conn = state.inner.conn.lock().await;
+                    if settings_repo::update(&conn, &previous_settings).is_err() {
+                        return Err(CommandError::Storage);
+                    }
+                }
+                {
+                    let mut runtime = state.inner.runtime.lock().await;
+                    let (child, relay, previous, config_path, connection) = live_runtime;
+                    if child.is_none() {
+                        return Err(error);
+                    }
+                    runtime.child = child;
+                    runtime.auth_relay = relay;
+                    runtime.previous = previous;
+                    runtime.config_path = config_path;
+                    runtime.connection = connection.clone();
+                    crate::commands::shared::emit_connection(&connection);
+                }
+                return Err(error);
             }
+            // Swap succeeded: stop the replaced core and relay and remove its
+            // temp config so no orphaned xray process survives the swap.
+            let (mut old_child, old_relay, _, old_config, _) = live_runtime;
+            drop(old_relay);
+            crate::commands::shared::stop_child(&mut old_child);
+            crate::commands::shared::remove_config(&old_config);
         }
     }
     Ok(value.into())

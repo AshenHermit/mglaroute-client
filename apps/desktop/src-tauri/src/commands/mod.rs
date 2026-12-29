@@ -326,6 +326,9 @@ struct RuntimeState {
     previous: Option<PreviousProxy>,
     config_path: Option<PathBuf>,
     proxy: Box<dyn ProxyBackend + Send + Sync>,
+    /// Loopback credential-injecting relay owned by the live connection slot.
+    /// Dropped on teardown/switch so the OS proxy has no stale listener.
+    auth_relay: Option<crate::platform::proxy_relay::AuthRelay>,
     last_switch: Option<DateTime<Utc>>,
     /// TUN fd owned by the connection slot until handed to the launcher. The
     /// launcher consumes and closes it, so this is `None` for a live core.
@@ -473,6 +476,7 @@ impl AppState {
                     previous: None,
                     config_path: None,
                     proxy,
+                    auth_relay: None,
                     last_switch: None,
                     tun_fd: None,
                     vpn_active: false,
@@ -892,7 +896,7 @@ mod tests {
         apply_reconnect, candidates, missing_server_target, switch_if_current_missing,
     };
     use crate::platform::proxy::{
-        override_string, proxy_string, proxy_url, InMemoryProxy, PreviousProxy, ProxyBackend, ProxyError,
+        override_string, proxy_string, InMemoryProxy, PreviousProxy, ProxyBackend, ProxyError,
     };
     use crate::probe::cycle::{
         ProbeOutcome, ProbeProgress, ProbeServerEvent, ProbeServerStatus, ProbeServiceResult,
@@ -2753,13 +2757,14 @@ mod tests {
             let conn = state.inner.conn.lock().await;
             profile_repo::ensure_inbound_auth(&conn, profile_id).expect("inbound auth")
         };
-        runtime
-            .proxy
-            .apply(
-                &proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
-                &[],
-            )
-            .expect("apply proxy");
+        let relay = crate::platform::proxy_relay::AuthRelay::start(
+            port,
+            &auth_id,
+            &auth_password,
+        )
+        .expect("relay");
+        runtime.proxy.apply(&relay.server(), &[]).expect("apply proxy");
+        runtime.auth_relay = Some(relay);
         runtime.child = Some(child);
         runtime.previous = Some(previous);
         runtime.config_path = Some(config_path.clone());
@@ -2920,8 +2925,6 @@ mod tests {
             server: "proxy.example:8080".to_string(),
             override_list: "<local>;intranet".to_string(),
         };
-        let (auth_id, auth_password) =
-            profile_repo::ensure_inbound_auth(&conn, "p-best").expect("inbound auth");
         let proxy = Arc::new(InMemoryProxy::new(original.clone()));
         let restores = Arc::new(AtomicUsize::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -2952,10 +2955,14 @@ mod tests {
                 "cooldown must not be touched"
             );
         }
+        let relay_server = {
+            let runtime = state.inner.runtime.lock().await;
+            runtime.auth_relay.as_ref().expect("relay").server()
+        };
         assert_eq!(
             proxy.state(),
             PreviousProxy::Manual {
-                server: proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
+                server: relay_server,
                 override_list: override_string(&[]),
             },
             "proxy ownership stays with the new core"
@@ -3092,14 +3099,10 @@ mod tests {
         );
         assert_eq!(runtime.connection.status, ConnectionStatus::Connected);
         assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-best"));
-        let (auth_id, auth_password) = {
-            let conn = state.inner.conn.lock().await;
-            profile_repo::ensure_inbound_auth(&conn, "p-best").expect("inbound auth")
-        };
         assert_eq!(
             runtime.proxy.current().expect("current proxy"),
             PreviousProxy::Manual {
-                server: proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
+                server: runtime.auth_relay.as_ref().expect("relay").server(),
                 override_list: override_string(&[]),
             }
         );
@@ -3153,19 +3156,17 @@ mod tests {
                 .expect("switch");
         }
 
-        let (auth_id, auth_password) = {
-            let conn = state.inner.conn.lock().await;
-            profile_repo::ensure_inbound_auth(&conn, "p-best").expect("inbound auth")
-        };
-        let local = PreviousProxy::Manual {
-            server: proxy_url("127.0.0.1", port, Some((&auth_id, &auth_password))),
-            override_list: override_string(&[]),
-        };
         assert_eq!(
             restores.load(Ordering::SeqCst),
             0,
             "switch must not restore the user's original proxy"
         );
+        let runtime = state.inner.runtime.lock().await;
+        let relay_server = runtime.auth_relay.as_ref().expect("relay").server();
+        let local = PreviousProxy::Manual {
+            server: relay_server.clone(),
+            override_list: override_string(&[]),
+        };
         let observed = samples
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3174,12 +3175,10 @@ mod tests {
         assert!(
             observed.iter().all(|value| matches!(
                 value,
-                PreviousProxy::Manual { server, .. }
-                    if server.ends_with(&format!(":{port}"))
+                PreviousProxy::Manual { server, .. } if server.starts_with("127.0.0.1:")
             )),
-            "proxy must stay pointed at the local proxy across the switch: {observed:?}"
+            "proxy must stay pointed at a local relay across the switch: {observed:?}"
         );
-        let runtime = state.inner.runtime.lock().await;
         assert_eq!(runtime.proxy.current().expect("current proxy"), local);
         assert_eq!(
             runtime.previous.as_ref(),
@@ -4006,7 +4005,7 @@ mod tests {
         assert!(runtime.config_path.is_none());
         assert!(matches!(
             runtime.proxy.current().expect("proxy still ours"),
-            PreviousProxy::Manual { server, .. } if server.ends_with(":10808")
+            PreviousProxy::Manual { server, .. } if server.starts_with("127.0.0.1:")
         ));
         assert!(!config_path.exists());
     }
@@ -4084,7 +4083,7 @@ mod tests {
             assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-1"));
             assert!(matches!(
                 runtime.proxy.current().expect("proxy still ours"),
-                PreviousProxy::Manual { server, .. } if server.ends_with(&format!(":{port}"))
+                PreviousProxy::Manual { server, .. } if server.starts_with("127.0.0.1:")
             ));
         }
         assert!(config_path.exists(), "old config must remain for recovery");
@@ -4135,7 +4134,7 @@ mod tests {
             assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-1"));
             assert!(matches!(
                 runtime.proxy.current().expect("proxy still ours"),
-                PreviousProxy::Manual { server, .. } if server.ends_with(&format!(":{port}"))
+                PreviousProxy::Manual { server, .. } if server.starts_with("127.0.0.1:")
             ));
         }
         assert!(config_path.exists(), "old config must remain for recovery");
@@ -4150,6 +4149,7 @@ mod tests {
         struct ConfigCapturingLauncher {
             stopped: Arc<AtomicBool>,
             snapshots: Arc<std::sync::Mutex<Vec<ConfigSnapshot>>>,
+            configs: Arc<std::sync::Mutex<Vec<(std::path::PathBuf, String)>>>,
         }
         impl CoreLauncher for ConfigCapturingLauncher {
             fn launch(
@@ -4160,6 +4160,12 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push(snapshot.clone());
+                let text = std::fs::read_to_string(&snapshot.config_path)
+                    .map_err(|error| error.to_string())?;
+                self.configs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((snapshot.config_path.clone(), text));
                 Ok(Box::new(FakeHandle {
                     exited: false,
                     stopped: self.stopped.clone(),
@@ -4178,6 +4184,7 @@ mod tests {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let configs = Arc::new(std::sync::Mutex::new(Vec::new()));
         let proxy = InMemoryProxy::new(PreviousProxy::Direct);
         let state = AppState::new(
             conn,
@@ -4186,6 +4193,7 @@ mod tests {
             Box::new(ConfigCapturingLauncher {
                 stopped: stopped.clone(),
                 snapshots: snapshots.clone(),
+                configs: configs.clone(),
             }),
         );
         prepare_connected(
@@ -4235,7 +4243,12 @@ mod tests {
             let snaps = snapshots.lock().expect("lock");
             assert_eq!(snaps.len(), 3, "dns toggle must swap core");
             assert_eq!(snaps[2].remote_dns, Some(settings.remote_dns_servers.clone()));
-            let config_text = std::fs::read_to_string(&snaps[2].config_path).expect("config");
+            let (_, config_text) = configs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(2)
+                .expect("third config captured")
+                .clone();
             assert!(config_text.contains("\"dns\""), "written config must carry dns");
             assert!(config_text.contains("dns-out"), "written config must carry dns-out");
         }
@@ -4244,6 +4257,89 @@ mod tests {
             assert_eq!(runtime.connection.status, ConnectionStatus::Connected);
             assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-1"));
             assert!(runtime.child.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_update_failed_live_swap_rolls_back_db_and_restores_core() {
+        use crate::commands::settings::settings_update_impl;
+
+        struct FailSecondLauncher {
+            launches: Arc<AtomicUsize>,
+            stopped: Arc<AtomicBool>,
+        }
+        impl CoreLauncher for FailSecondLauncher {
+            fn launch(
+                &self,
+                _snapshot: &ConfigSnapshot,
+            ) -> std::result::Result<Box<dyn CoreHandle>, String> {
+                if self.launches.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    return Err("launch failed".into());
+                }
+                Ok(Box::new(FakeHandle {
+                    exited: false,
+                    stopped: self.stopped.clone(),
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = conn_with_profiles();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let mut settings = settings_repo::get(&conn).expect("settings");
+        settings.local_proxy_port = i64::from(port);
+        settings.system_proxy_enabled = true;
+        settings_repo::update(&conn, &settings).expect("update settings");
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let state = AppState::new(
+            conn,
+            dir.path().to_path_buf(),
+            Box::new(InMemoryProxy::new(PreviousProxy::Direct)),
+            Box::new(FailSecondLauncher {
+                launches: launches.clone(),
+                stopped: stopped.clone(),
+            }),
+        );
+        prepare_connected(
+            &state,
+            "p-1",
+            PreviousProxy::Direct,
+            port,
+            stopped.clone(),
+            true,
+        )
+        .await;
+        assert!(connect_impl(&state, Some("p-1".to_string()))
+            .await
+            .is_ok());
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        let error = settings_update_impl(
+            &state,
+            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, Some("0.0.0.0".to_string()), None, None,
+        )
+        .await
+        .expect_err("swap failure must surface");
+        assert_eq!(error, CommandError::Core);
+
+        {
+            let conn = state.inner.conn.lock().await;
+            assert_eq!(
+                settings_repo::get(&conn).expect("settings").connection_host,
+                "127.0.0.1",
+                "failed update must roll back SQLite"
+            );
+        }
+        {
+            let runtime = state.inner.runtime.lock().await;
+            assert_eq!(runtime.connection.status, ConnectionStatus::Connected);
+            assert_eq!(runtime.connection.profile_id.as_deref(), Some("p-1"));
+            assert!(runtime.child.is_some());
+            assert!(runtime.auth_relay.is_some());
         }
     }
 

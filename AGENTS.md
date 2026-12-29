@@ -280,13 +280,17 @@ Connection host, Remote DNS and inbound auth pass implemented: global settings
 `defaults.json`, `https://` only) persist via `PRAGMA user_version = 13`
 (v12→v13 additive columns). Each profile gets CSPRNG-generated
 `inbound_auth_id` / `inbound_auth_password` once, preserved across refetch;
-desktop connection configs add the `mixed` inbound `auth` object and proxy URLs
-carry `http://<user>:<pass>@<host>:<port>` while OS proxy loopback stays safe.
-Enabling Remote DNS injects `dns` + `dns-out` and direct Freedom rules for DoH
-hostnames into desktop connection configs only; probes and Android configs keep
-no `dns` key. Changing connection host or remote DNS while connected swaps the
-live desktop core in place (rollback on failure); unrelated settings do not
-restart it. Credentials never reach logs, errors, sidecars or frontend settings.
+desktop connection configs add the `mixed` inbound `auth` object. The OS proxy
+points at a loopback `AuthRelay` that injects `Proxy-Authorization: Basic` on
+every request and forwards to the authenticated mixed inbound (never embed
+credentials in OS proxy strings; WinInet/GNOME do not send them). Enabling Remote
+DNS injects `dns` + `dns-out` and direct Freedom rules for DoH hostnames into
+desktop connection configs only; probes and Android configs keep no `dns` key.
+Changing connection host or remote DNS while connected swaps the live desktop
+core in place (rollback restores SQLite and the exact previous core/relay/proxy
+ownership on failure); unrelated settings do not restart it. Credentials never
+reach logs, errors, sidecars or frontend settings. LAN clients of `0.0.0.0` must
+use the per-profile generated credentials, which have no UI display.
 Spec: `docs/backlog/2026-12-29-connection-host-remote-dns-ready-spec.md`.
 Plan: `docs/superpowers/plans/2026-12-29-connection-host-remote-dns.md`.
 

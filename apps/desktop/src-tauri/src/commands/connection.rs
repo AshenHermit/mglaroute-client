@@ -11,7 +11,7 @@ use crate::core::config::{
 };
 use crate::core::snapshot::{snapshot_for, snapshot_for_connection};
 use crate::core::supervisor::wait_for_port;
-use crate::platform::proxy::proxy_url;
+use crate::platform::proxy_relay::AuthRelay;
 use crate::platform::vpn::map_vpn_error;
 use crate::platform::vpn::mobile::VPN_PLUGIN_PACKAGE;
 use crate::storage::models::Profile;
@@ -355,6 +355,9 @@ pub(crate) async fn connect_impl(
     let old_config = {
         let mut runtime = state.inner.runtime.lock().await;
         runtime.previous = None;
+        // Drop the old relay only after the new core has started; until then
+        // the OS proxy still points at the relay, which will follow the new
+        // core once readiness succeeds.
         runtime.config_path.take()
     };
     remove_config(&old_config);
@@ -373,7 +376,11 @@ pub(crate) async fn connect_impl(
     // snapshot carrying listen host, auth and optional remote DNS.
     let inbound_auth = {
         let conn = state.inner.conn.lock().await;
-        profile_repo::ensure_inbound_auth(&conn, &profile.id).map_err(|_| CommandError::Core)?
+        profile_repo::ensure_inbound_auth(&conn, &profile.id)
+            .map_err(|error| {
+                log::warn!(target: "mglaroute", "op=inbound_auth code=storage error={error}");
+                CommandError::Storage
+            })?
     };
     let listen_host = settings.connection_host.clone();
     let remote_dns = if settings.remote_dns_enabled {
@@ -466,28 +473,41 @@ pub(crate) async fn connect_impl(
                 }
             }
         };
-        // Re-apply only after the replacement core is ready. The applied state
-        // is unchanged across a switch with the same port/exclusions.
-        let applied = {
-            let runtime = state.inner.runtime.lock().await;
-            runtime.proxy.apply(
-                &proxy_url(&listen_host, port, Some((&inbound_auth.0, &inbound_auth.1))),
-                &exclusions,
-            )
-        };
-        if applied.is_err() {
-            stop_child(&mut child);
-            remove_config(&Some(snapshot.config_path.clone()));
-            mark_faulted(state).await;
-            return Err(CommandError::Proxy);
-        }
         previous.or(captured)
     } else {
         previous
     };
 
+    // Start the loopback relay after the new core is ready. The OS proxy
+    // always points at the relay (never at credentials embedded in the
+    // registry/env), so WinInet and GNOME send unauthenticated requests that
+    // the relay forwards with `Proxy-Authorization: Basic`.
+    let relay = match AuthRelay::start(port, &inbound_auth.0, &inbound_auth.1) {
+        Ok(relay) => relay,
+        Err(_) => {
+            stop_child(&mut child);
+            remove_config(&Some(snapshot.config_path.clone()));
+            mark_faulted(state).await;
+            return Err(CommandError::Proxy);
+        }
+    };
+    if settings.system_proxy_enabled {
+        let applied = {
+            let runtime = state.inner.runtime.lock().await;
+            runtime.proxy.apply(&relay.server(), &exclusions)
+        };
+        if applied.is_err() {
+            drop(relay);
+            stop_child(&mut child);
+            remove_config(&Some(snapshot.config_path.clone()));
+            mark_faulted(state).await;
+            return Err(CommandError::Proxy);
+        }
+    }
+
     let mut runtime = state.inner.runtime.lock().await;
     runtime.child = child;
+    runtime.auth_relay = Some(relay);
     runtime.previous = previous;
     runtime.config_path = Some(snapshot.config_path);
     runtime.connection = ConnectionStatePayload {
@@ -570,14 +590,16 @@ pub(crate) async fn disconnect_impl(
     if state.inner.android {
         return disconnect_impl_android(state).await;
     }
-    let (mut child, previous, config_path) = {
+    let (mut child, previous, config_path, auth_relay) = {
         let mut runtime = state.inner.runtime.lock().await;
         (
             runtime.child.take(),
             runtime.previous.take(),
             runtime.config_path.take(),
+            runtime.auth_relay.take(),
         )
     };
+    drop(auth_relay);
 
     let stopped = stop_child(&mut child);
     if !stopped && child.is_some() {
