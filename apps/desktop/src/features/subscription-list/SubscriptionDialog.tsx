@@ -1,9 +1,11 @@
 import { type FeedService, type Subscription } from "@mglaroute/contracts";
 import { useEffect, useRef, useState } from "react";
+import { useForm } from "react-hook-form";
 import { Button } from "../../components/ui/button";
 import { Dialog } from "../../components/ui/dialog";
 import { Select } from "../../components/ui/field";
 import { Input } from "../../components/ui/input";
+import { UnitInput } from "../../components/ui/unit-input";
 import { Tabs, TabsList, TabsTrigger, TabsContent, TabsContents, TabsHighlight, TabsHighlightItem } from "../../components/ui/tabs";
 import { invoke } from "../../lib/invoke";
 import { useAppStore } from "../../stores/app.store";
@@ -34,6 +36,8 @@ const SORTS = [
 ] as const;
 
 type FeedForm = {
+  name: string;
+  url: string;
   protocol: string;
   reachable: string;
   anycast: string;
@@ -44,6 +48,8 @@ type FeedForm = {
 };
 
 const INITIAL_FEED_FORM: FeedForm = {
+  name: "",
+  url: "",
   protocol: "",
   reachable: "",
   anycast: "",
@@ -69,10 +75,12 @@ function isFeedUrl(raw?: string | null): boolean {
 }
 
 function feedFormFromUrl(raw?: string | null): FeedForm {
-  if (!isFeedUrl(raw)) return INITIAL_FEED_FORM;
+  if (!isFeedUrl(raw)) return { ...INITIAL_FEED_FORM, url: raw ?? "" };
   const params = new URL(raw!).searchParams;
   const sort = params.get("sort") ?? "";
   return {
+    name: "",
+    url: raw ?? "",
     protocol: params.get("protocol") ?? "",
     reachable: params.get("reachable") ?? "",
     anycast: params.get("anycast") ?? "",
@@ -107,12 +115,23 @@ export function SubscriptionDialog({
   onSaved,
 }: SubscriptionDialogProps) {
   const setNotice = useAppStore((store) => store.setNotice);
-  const [name, setName] = useState(subscription?.name ?? "");
-  const [url, setUrl] = useState(subscription?.url ?? "");
   const [tab, setTab] = useState<"url" | "mglaroute">(
     isFeedUrl(subscription?.url) ? "mglaroute" : "url",
   );
-  const [form, setForm] = useState<FeedForm>(feedFormFromUrl(subscription?.url));
+  const {
+    register,
+    handleSubmit,
+    watch,
+    setValue,
+    getValues,
+    formState: { isDirty },
+  } = useForm<FeedForm>({
+    defaultValues: {
+      ...feedFormFromUrl(subscription?.url),
+      name: subscription?.name ?? "",
+    },
+  });
+  const form = watch();
   const [services, setServices] = useState<FeedService[] | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -133,52 +152,63 @@ export function SubscriptionDialog({
   }, [tab, services]);
 
   const toggleService = (id: string) => {
-    setForm((current) => ({
-      ...current,
-      services: current.services.includes(id)
-        ? current.services.filter((service) => service !== id)
-        : [...current.services, id],
-    }));
+    const current = getValues("services");
+    setValue("services", current.includes(id)
+      ? current.filter((service) => service !== id)
+      : [...current, id], { shouldDirty: true });
   };
 
   const generatedUrl = buildFeedUrl(form);
+  const canSubmit =
+    mode === "add"
+      ? (tab === "mglaroute" ? generatedUrl : form.url).trim().length > 0
+      : isDirty;
 
-  const generate = () => {
-    setUrl(generatedUrl);
-  };
-
-  const save = async () => {
-    if (savingRef.current) return;
-    const trimmed = (tab === "mglaroute" ? generatedUrl : url).trim();
+  const submit = () => {
+    // Synchronous validation/guard: two clicks in the same turn must not start
+    // two in-flight saves. RHF owns form state; handleSubmit validates before invoke.
+    const values = getValues();
+    const trimmed = (tab === "mglaroute" ? buildFeedUrl(values) : values.url).trim();
     if (!trimmed) {
       setNotice("Subscription URL is required");
       return;
     }
-    if (mode === "edit" && !name.trim()) {
+    if (mode === "edit" && !values.name.trim()) {
       setNotice("Name is required");
       return;
     }
+    if (savingRef.current) return;
+    // Claim in-flight guard synchronously, before RHF's async validation.
     savingRef.current = true;
     setSaving(true);
-    try {
-      const saved =
-        mode === "edit"
-          ? await invoke("subscription_update", {
-              id: subscription!.id,
-              name: name.trim(),
-              url: trimmed,
-            })
-          : await invoke(
-              "subscription_add",
-              name.trim() ? { url: trimmed, name: name.trim() } : { url: trimmed },
-            );
-      onSaved(saved);
-    } catch {
-      setNotice(mode === "add" ? "Could not add subscription" : "Could not update subscription");
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-    }
+    // Start the invoke before awaiting RHF validation so a second click in the
+    // same turn cannot race into a second pending subscription_add.
+    const formValues = getValues();
+    const effectiveUrl = (
+      tab === "mglaroute" ? buildFeedUrl(formValues) : formValues.url
+    ).trim();
+    const effectiveName = formValues.name.trim();
+    const start = mode === "edit"
+      ? invoke("subscription_update", {
+          id: subscription!.id,
+          name: effectiveName,
+          url: effectiveUrl,
+        })
+      : invoke(
+          "subscription_add",
+          effectiveName ? { url: effectiveUrl, name: effectiveName } : { url: effectiveUrl },
+        );
+    void handleSubmit(async () => {
+      try {
+        const saved = await start;
+        onSaved(saved);
+      } catch {
+        setNotice(mode === "add" ? "Could not add subscription" : "Could not update subscription");
+      } finally {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    })();
   };
 
   return (
@@ -195,8 +225,7 @@ export function SubscriptionDialog({
           </label>
           <Input
             id="subscription-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
+            {...register("name")}
             placeholder="e.g. My subscription"
           />
         </div>
@@ -219,8 +248,7 @@ export function SubscriptionDialog({
               </label>
               <Input
                 id="subscription-url"
-                value={url}
-                onChange={(event) => setUrl(event.target.value)}
+                {...register("url")}
                 placeholder="https://example.com/subscription"
               />
             </TabsContent>
@@ -233,8 +261,7 @@ export function SubscriptionDialog({
                   </label>
                   <Select
                     id="feed-protocol"
-                    value={form.protocol}
-                    onChange={(event) => setForm({ ...form, protocol: event.target.value })}
+                    {...register("protocol")}
                   >
                     <option value="">All</option>
                     <option value="vless">VLESS</option>
@@ -249,8 +276,7 @@ export function SubscriptionDialog({
                   </label>
                   <Select
                     id="feed-reachable"
-                    value={form.reachable}
-                    onChange={(event) => setForm({ ...form, reachable: event.target.value })}
+                    {...register("reachable")}
                   >
                     <option value="">All</option>
                     <option value="true">Yes</option>
@@ -263,8 +289,7 @@ export function SubscriptionDialog({
                   </label>
                   <Select
                     id="feed-anycast"
-                    value={form.anycast}
-                    onChange={(event) => setForm({ ...form, anycast: event.target.value })}
+                    {...register("anycast")}
                   >
                     <option value="">All</option>
                     <option value="true">Yes</option>
@@ -277,8 +302,7 @@ export function SubscriptionDialog({
                   </label>
                   <Select
                     id="feed-sort"
-                    value={form.sort}
-                    onChange={(event) => setForm({ ...form, sort: event.target.value })}
+                    {...register("sort")}
                   >
                     {SORTS.map((sort) => (
                       <option key={sort} value={sort}>
@@ -294,14 +318,13 @@ export function SubscriptionDialog({
                   <label htmlFor="feed-limit" className="block text-xs text-muted-foreground">
                     Limit
                   </label>
-                  <Input
+                  <UnitInput
                     id="feed-limit"
-                    type="number"
+                    unit="servers"
                     placeholder="1-1000"
                     min={1}
                     max={1000}
-                    value={form.limit}
-                    onChange={(event) => setForm({ ...form, limit: event.target.value })}
+                    {...register("limit")}
                   />
                 </div>
                 <div className="space-y-1">
@@ -311,8 +334,7 @@ export function SubscriptionDialog({
                   <Input
                     id="feed-search"
                     placeholder="Remarks, name or address"
-                    value={form.search}
-                    onChange={(event) => setForm({ ...form, search: event.target.value })}
+                    {...register("search")}
                   />
                 </div>
               </div>
@@ -341,7 +363,12 @@ export function SubscriptionDialog({
               )}
 
               <div className="flex flex-wrap items-center gap-2">
-                <Button onClick={generate}>Generate link</Button>
+                <Button
+                  variant={generatedUrl.trim() ? "primary" : "secondary"}
+                  onClick={() => setValue("url", buildFeedUrl(getValues()), { shouldDirty: true })}
+                >
+                  Generate link
+                </Button>
               </div>
 
               <div className="space-y-1">
@@ -366,7 +393,11 @@ export function SubscriptionDialog({
           <Button variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={() => void save()} disabled={saving}>
+          <Button
+            variant={canSubmit ? "primary" : "secondary"}
+            onClick={submit}
+            disabled={saving || !canSubmit}
+          >
             {mode === "add" ? "Add subscription" : "Save changes"}
           </Button>
         </div>

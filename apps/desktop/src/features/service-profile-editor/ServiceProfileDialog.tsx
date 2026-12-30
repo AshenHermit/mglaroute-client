@@ -1,8 +1,10 @@
 import { DEFAULT_SETTINGS, type ServiceProfile } from "@mglaroute/contracts";
 import { useState } from "react";
+import { useForm } from "react-hook-form";
 import { Button } from "../../components/ui/button";
 import { Dialog } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
+import { UnitInput } from "../../components/ui/unit-input";
 import { Switch } from "../../components/ui/switch";
 import { invoke } from "../../lib/invoke";
 import { useAppStore } from "../../stores/app.store";
@@ -29,22 +31,39 @@ export function ServiceProfileDialog({
   onSaved,
 }: ServiceProfileDialogProps) {
   const setNotice = useAppStore((store) => store.setNotice);
-  const [name, setName] = useState(() => profile?.name ?? "");
-  const [drafts, setDrafts] = useState<ServiceTestUrlDraft[]>(() =>
+  const initialDrafts = () =>
     profile
       ? profile.testUrls.map(serviceTestUrlToDraft)
-      : [makeServiceTestUrlDraft()],
-  );
+      : [makeServiceTestUrlDraft()];
+  const {
+    register,
+    handleSubmit,
+    getValues,
+    setValue,
+    watch,
+    formState: { isDirty },
+  } = useForm<{ name: string; drafts: ServiceTestUrlDraft[] }>({
+    defaultValues: { name: profile?.name ?? "", drafts: initialDrafts() },
+  });
+  const values = watch();
+  const drafts = values.drafts;
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const canSubmit =
+    mode === "add"
+      ? values.name.trim().length > 0 &&
+        drafts.some((draft) => draft.url.trim().length > 0)
+      : isDirty;
 
   const patchDraft = (index: number, patch: Partial<ServiceTestUrlDraft>) => {
-    setDrafts((current) =>
-      current.map((draft, i) => (i === index ? { ...draft, ...patch } : draft)),
+    setValue(
+      "drafts",
+      getValues("drafts").map((draft, i) => (i === index ? { ...draft, ...patch } : draft)),
+      { shouldDirty: true },
     );
   };
 
-  const save = async () => {
+  const save = handleSubmit(async ({ name, drafts }) => {
     if (saving) return;
     const trimmedName = name.trim();
     if (!trimmedName) {
@@ -80,7 +99,7 @@ export function ServiceProfileDialog({
     } finally {
       setSaving(false);
     }
-  };
+  });
 
   return (
     <Dialog
@@ -96,9 +115,8 @@ export function ServiceProfileDialog({
           <Input
             id="profile-name"
             data-testid="profile-name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
             placeholder="Critical services"
+            {...register("name")}
           />
         </div>
 
@@ -117,7 +135,11 @@ export function ServiceProfileDialog({
                 <Button
                   variant="secondary"
                   onClick={() =>
-                    setDrafts((current) => current.filter((_, i) => i !== index))
+                    setValue(
+                      "drafts",
+                      getValues("drafts").filter((_, i) => i !== index),
+                      { shouldDirty: true },
+                    )
                   }
                 >
                   Remove
@@ -166,10 +188,10 @@ export function ServiceProfileDialog({
                 </label>
               </div>
               {draft.customBytes && (
-                <Input
+                <UnitInput
                   aria-label={`Body bytes ${index + 1}`}
                   data-testid={`service-bytes-${index}`}
-                  type="number"
+                  unit="bytes"
                   min={0}
                   max={1_048_576}
                   value={draft.bodyBytes}
@@ -194,7 +216,11 @@ export function ServiceProfileDialog({
 
         <Button
           variant="secondary"
-          onClick={() => setDrafts((current) => [...current, makeServiceTestUrlDraft()])}
+          onClick={() =>
+            setValue("drafts", [...getValues("drafts"), makeServiceTestUrlDraft()], {
+              shouldDirty: true,
+            })
+          }
         >
           Add URL
         </Button>
@@ -209,7 +235,12 @@ export function ServiceProfileDialog({
           <Button variant="secondary" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
-          <Button data-testid="save-service-profile" onClick={() => void save()} disabled={saving}>
+          <Button
+            data-testid="save-service-profile"
+            variant={canSubmit ? "primary" : "secondary"}
+            onClick={() => void save()}
+            disabled={!canSubmit || saving}
+          >
             {mode === "add" ? "Add profile" : "Save changes"}
           </Button>
         </div>

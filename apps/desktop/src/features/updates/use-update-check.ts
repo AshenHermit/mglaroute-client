@@ -1,5 +1,5 @@
 import { type UpdateInfo } from "@mglaroute/contracts";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { invoke } from "../../lib/invoke";
 import { useAppStore } from "../../stores/app.store";
 
@@ -15,7 +15,7 @@ export const UPDATE_CHECK_START_DELAY_MS = 1000;
  * retries on the next tick. A version is announced at most once per browser
  * session.
  */
-export function useUpdateCheck(): void {
+export function useUpdateCheck(): () => Promise<UpdateInfo | null> {
   const setUpdate = useAppStore((store) => store.setUpdate);
   const setNotice = useAppStore((store) => store.setNotice);
   const announced = useRef(new Set<string>());
@@ -24,30 +24,32 @@ export function useUpdateCheck(): void {
   // strand the Install button for up to six hours.
   const displayed = useRef<UpdateInfo | null>(null);
 
+  const checkNow = useCallback(async (): Promise<UpdateInfo | null> => {
+    try {
+      const info = await invoke("update_check");
+      if (info === null && displayed.current !== null) {
+        // Indistinguishable quiet failure - keep the last known update.
+        return null;
+      }
+      displayed.current = info;
+      setUpdate(info);
+      if (info && !announced.current.has(info.version)) {
+        announced.current.add(info.version);
+        setNotice(`Update available: ${info.version}`);
+      }
+      return info;
+    } catch {
+      // Silent by design: no notice, no error state. Retry next tick.
+      // Native error text never reaches the UI.
+      return null;
+    }
+  }, [setUpdate, setNotice]);
+
   useEffect(() => {
     let active = true;
-
     const check = () => {
-      void invoke("update_check")
-        .then((info) => {
-          if (!active) return;
-          if (info === null && displayed.current !== null) {
-            // Indistinguishable quiet failure — keep the last known update.
-            return;
-          }
-          displayed.current = info;
-          setUpdate(info);
-          if (info && !announced.current.has(info.version)) {
-            announced.current.add(info.version);
-            setNotice(`Update available: ${info.version}`);
-          }
-        })
-        .catch(() => {
-          // Silent by design: no notice, no error state. Retry next tick.
-          // Native error text never reaches the UI.
-        });
+      if (active) void checkNow();
     };
-
     const initialTimer = setTimeout(check, UPDATE_CHECK_START_DELAY_MS);
     const timer = setInterval(check, UPDATE_CHECK_INTERVAL_MS);
     return () => {
@@ -55,5 +57,7 @@ export function useUpdateCheck(): void {
       clearTimeout(initialTimer);
       clearInterval(timer);
     };
-  }, [setUpdate, setNotice]);
+  }, [checkNow]);
+
+  return checkNow;
 }

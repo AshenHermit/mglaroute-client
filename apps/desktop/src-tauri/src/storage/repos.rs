@@ -130,6 +130,11 @@ fn settings_from_row(row: &Row<'_>) -> Result<Settings> {
             .get::<_, i64>("test_current_server_interval_seconds")?
             .clamp(1, 86_400),
         test_timeout_ms: row.get("test_timeout_ms")?,
+        probe_core_retries: row.get::<_, i64>("probe_core_retries")?.clamp(0, 10),
+        probe_retry_delay_ms: row.get::<_, i64>("probe_retry_delay_ms")?.clamp(0, 10_000),
+        xray_startup_timeout_ms: row
+            .get::<_, i64>("xray_startup_timeout_ms")?
+            .clamp(100, 60_000),
         service_probe_body_bytes: row
             .get::<_, i64>("service_probe_body_bytes")?
             .clamp(0, 1_048_576),
@@ -613,9 +618,10 @@ pub mod settings_repo {
              reconnect_instant_on_failed_test, reconnect_failed_test_threshold, \
              reconnect_recovery_threshold, reconnect_switch_tolerance_ms, \
              ping_url, local_proxy_port, proxy_exclusions, system_proxy_enabled, \
-             connection_host, remote_dns_enabled, remote_dns_servers) \
+             connection_host, remote_dns_enabled, remote_dns_servers, \
+             probe_core_retries, probe_retry_delay_ms, xray_startup_timeout_ms) \
              VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 value.auto_refetch_enabled,
                 value.refetch_interval_minutes,
@@ -641,6 +647,9 @@ pub mod settings_repo {
                 value.connection_host,
                 value.remote_dns_enabled,
                 serde_json::to_string(&value.remote_dns_servers).unwrap_or_else(|_| "[]".to_string()),
+                value.probe_core_retries,
+                value.probe_retry_delay_ms,
+                value.xray_startup_timeout_ms,
             ],
         )?;
         Ok(())
@@ -672,6 +681,9 @@ pub mod settings_repo {
         value.reconnect_switch_tolerance_ms = value
             .reconnect_switch_tolerance_ms
             .clamp(0, 5_000);
+        value.probe_core_retries = value.probe_core_retries.clamp(0, 10);
+        value.probe_retry_delay_ms = value.probe_retry_delay_ms.clamp(0, 10_000);
+        value.xray_startup_timeout_ms = value.xray_startup_timeout_ms.clamp(100, 60_000);
         let changed = conn.execute(
             "UPDATE settings SET auto_refetch_enabled = ?1, refetch_interval_minutes = ?2, \
              auto_test_enabled = ?3, test_interval_minutes = ?4, test_current_server_enabled = ?5, \
@@ -683,7 +695,8 @@ pub mod settings_repo {
              reconnect_recovery_threshold = ?16, reconnect_switch_tolerance_ms = ?17, \
              ping_url = ?18, local_proxy_port = ?19, \
              proxy_exclusions = ?20, system_proxy_enabled = ?21, \
-             connection_host = ?22, remote_dns_enabled = ?23, remote_dns_servers = ?24 \
+             connection_host = ?22, remote_dns_enabled = ?23, remote_dns_servers = ?24, \
+             probe_core_retries = ?25, probe_retry_delay_ms = ?26, xray_startup_timeout_ms = ?27 \
              WHERE id = 1",
             params![
                 value.auto_refetch_enabled,
@@ -710,6 +723,9 @@ pub mod settings_repo {
                 value.connection_host,
                 value.remote_dns_enabled,
                 serde_json::to_string(&value.remote_dns_servers).unwrap_or_else(|_| "[]".to_string()),
+                value.probe_core_retries,
+                value.probe_retry_delay_ms,
+                value.xray_startup_timeout_ms,
             ],
         )?;
         if changed == 0 {

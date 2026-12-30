@@ -342,6 +342,28 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         )?;
     }
     tx.execute_batch("PRAGMA user_version = 13;")?;
+    let has_probe_core_retries = if has_settings_table {
+        let mut stmt = tx.prepare("PRAGMA table_info(settings)")?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut found = false;
+        for name in columns {
+            if name? == "probe_core_retries" {
+                found = true;
+                break;
+            }
+        }
+        found
+    } else {
+        false
+    };
+    if has_settings_table && !has_probe_core_retries {
+        tx.execute_batch(
+            "ALTER TABLE settings ADD COLUMN probe_core_retries INTEGER NOT NULL DEFAULT 2;
+             ALTER TABLE settings ADD COLUMN probe_retry_delay_ms INTEGER NOT NULL DEFAULT 200;
+             ALTER TABLE settings ADD COLUMN xray_startup_timeout_ms INTEGER NOT NULL DEFAULT 2000;",
+        )?;
+    }
+    tx.execute_batch("PRAGMA user_version = 14;")?;
     tx.execute_batch(include_str!("schema.sql"))?;
     // Seed the "RU blocked only" preset (inactive, direct catch-all) only on an
     // empty profiles table: existing users must never gain an auto-activated
@@ -384,7 +406,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let has_table: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_tags')",
@@ -425,7 +447,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let value: i64 = conn
             .query_row(
                 "SELECT test_concurrency FROM settings WHERE id = 1",
@@ -463,7 +485,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let settings = super::repos::settings_repo::get(&conn).unwrap();
         assert_eq!(settings.connection_host, "127.0.0.1");
         assert!(!settings.remote_dns_enabled);
@@ -476,6 +498,9 @@ mod tests {
                 "https://dns.google/dns-query",
             ]
         );
+        assert_eq!(settings.probe_core_retries, 2);
+        assert_eq!(settings.probe_retry_delay_ms, 200);
+        assert_eq!(settings.xray_startup_timeout_ms, 2000);
         migrate(&conn).unwrap();
     }
 
@@ -519,7 +544,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let settings = super::repos::settings_repo::get(&conn).unwrap();
         assert_eq!(settings.connection_host, "127.0.0.1");
         assert!(!settings.remote_dns_enabled);
@@ -532,6 +557,9 @@ mod tests {
                 "https://dns.google/dns-query",
             ]
         );
+        assert_eq!(settings.probe_core_retries, 2);
+        assert_eq!(settings.probe_retry_delay_ms, 200);
+        assert_eq!(settings.xray_startup_timeout_ms, 2000);
         let auth: (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT inbound_auth_id, inbound_auth_password FROM profiles WHERE id = 'p-1'",
@@ -567,7 +595,7 @@ mod tests {
         .unwrap();
         migrate(&conn).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let value: i64 = conn
             .query_row(
                 "SELECT reconnect_instant_on_failed_test FROM settings WHERE id = 1",
@@ -605,7 +633,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let settings = super::repos::settings_repo::get(&conn).unwrap();
         assert!(!settings.test_current_server_enabled);
         assert_eq!(settings.test_current_server_interval_seconds, 30);
@@ -663,7 +691,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let result = super::repos::profile_repo::list_service_results(&conn).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].latency_ms, None);
@@ -719,7 +747,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         let value: String = conn
             .query_row(
                 "SELECT service_success_status_codes FROM settings WHERE id = 1",
@@ -780,7 +808,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         assert_eq!(value, 1);
 
         migrate(&conn).unwrap();
@@ -837,7 +865,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
 
         let mut stmt = conn.prepare("PRAGMA table_info(routing_profiles)").unwrap();
         let columns: Vec<String> = stmt
@@ -885,7 +913,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         assert!(super::routing_repo::get_profile(&conn, "rtp-1")
             .unwrap()
             .is_some());

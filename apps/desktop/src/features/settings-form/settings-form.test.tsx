@@ -18,6 +18,9 @@ const settings = {
   testCurrentServerEnabled: false,
   testCurrentServerIntervalSeconds: 30,
   testTimeoutMs: 2000,
+  probeCoreRetries: 2,
+  probeRetryDelayMs: 200,
+  xrayStartupTimeoutMs: 2000,
   serviceDeepProbeEnabled: true,
   serviceProbeBodyBytes: 32768,
   serviceSuccessStatusCodes: "",
@@ -328,6 +331,97 @@ describe("SettingsForm", () => {
     expect(row?.className).not.toContain("sm:grid-cols-2");
     expect(row?.parentElement?.parentElement?.parentElement?.className).toContain(
       "@container",
+    );
+  });
+
+  it("renders collapsible details for settings and keeps them closed by default", async () => {
+    render(<SettingsForm />);
+    await screen.findByRole("switch", { name: /auto refetch/i });
+
+    const triggers = screen.getAllByRole("button", { name: "Details" });
+    expect(triggers.length).toBeGreaterThan(20);
+    expect(triggers[0].getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText(/Default 2, clamped 0-10/)).toBeNull();
+
+    fireEvent.click(triggers[0]);
+    expect(triggers[0].getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(triggers[0]);
+    expect(triggers[0].getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("shows visible units on every numeric settings input", async () => {
+    render(<SettingsForm />);
+    await screen.findByRole("switch", { name: /auto refetch/i });
+
+    const units = [
+      [/test interval/i, "min"],
+      [/current server probe interval/i, "s"],
+      [/test timeout/i, "ms"],
+      [/probe core retries/i, "retries"],
+      [/probe retry delay/i, "ms"],
+      [/xray startup timeout/i, "ms"],
+      [/service body bytes/i, "bytes"],
+      [/test concurrency/i, "cores"],
+      [/reconnect cooldown/i, "s"],
+      [/failed test threshold/i, "tests"],
+      [/recovery threshold/i, "tests"],
+      [/switch tolerance/i, "ms"],
+      [/local proxy port/i, "port"],
+    ] as const;
+    for (const [name, unit] of units) {
+      const input = screen.getByRole("spinbutton", { name });
+      expect(input.parentElement?.textContent).toContain(unit);
+    }
+  });
+
+  it("keeps Save settings secondary and disabled until a field changes", async () => {
+    render(<SettingsForm />);
+    await screen.findByRole("switch", { name: /auto refetch/i });
+
+    const save = screen.getByRole("button", { name: "Save settings" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(save.className).toContain("bg-muted");
+
+    const input = screen.getByRole("spinbutton", { name: /test concurrency/i });
+    fireEvent.change(input, { target: { value: "12" } });
+    expect(save.disabled).toBe(false);
+    expect(save.className).toContain("bg-primary");
+
+    fireEvent.click(save);
+    await waitFor(() => expect(save.disabled).toBe(true));
+  });
+
+  it("persists probe retry and startup timeout settings", async () => {
+    render(<SettingsForm />);
+    const retries = (await screen.findByRole("spinbutton", {
+      name: /probe core retries/i,
+    })) as HTMLInputElement;
+    const delay = screen.getByRole("spinbutton", { name: /probe retry delay/i }) as HTMLInputElement;
+    const startup = screen.getByRole("spinbutton", { name: /xray startup timeout/i }) as HTMLInputElement;
+    expect(retries.value).toBe("2");
+    expect(delay.value).toBe("200");
+    expect(startup.value).toBe("2000");
+    expect(retries.min).toBe("0");
+    expect(retries.max).toBe("10");
+    expect(delay.min).toBe("0");
+    expect(delay.max).toBe("10000");
+    expect(startup.min).toBe("100");
+    expect(startup.max).toBe("60000");
+
+    fireEvent.change(retries, { target: { value: "4" } });
+    fireEvent.change(delay, { target: { value: "500" } });
+    fireEvent.change(startup, { target: { value: "5000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+
+    await waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "settings_update",
+        expect.objectContaining({
+          probeCoreRetries: 4,
+          probeRetryDelayMs: 500,
+          xrayStartupTimeoutMs: 5000,
+        }),
+      ),
     );
   });
 

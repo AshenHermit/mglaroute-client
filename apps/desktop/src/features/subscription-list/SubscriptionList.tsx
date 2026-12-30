@@ -2,7 +2,7 @@ import { type Subscription } from "@mglaroute/contracts";
 import { useEffect, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
-import { Input } from "../../components/ui/input";
+import { UnitInput } from "../../components/ui/unit-input";
 import { Switch } from "../../components/ui/switch";
 import { commandErrorCode, invoke } from "../../lib/invoke";
 import { useAppStore } from "../../stores/app.store";
@@ -183,13 +183,14 @@ export function SubscriptionList() {
                   >
                     Refetch interval for {subscription.name} (minutes)
                   </label>
-                  <Input
+                  <UnitInput
                     id={`subscription-interval-${subscription.id}`}
                     aria-label={`Refetch interval for ${subscription.name} (minutes)`}
-                    type="number"
+                    unit="min"
                     placeholder="e.g. 15 minutes"
+                    hint="0 disables scheduled refetch"
                     min={0}
-                    className="w-20 shrink-0"
+                    className="w-32 shrink-0"
                     value={intervals[subscription.id] ?? String(subscription.autoRefetchMinutes)}
                     onChange={(event) =>
                       setIntervals({ ...intervals, [subscription.id]: event.target.value })
@@ -206,6 +207,7 @@ export function SubscriptionList() {
 
       {dialog && (
         <SubscriptionDialog
+          key={`${dialog.mode}:${dialog.subscription?.id ?? "new"}`}
           open
           mode={dialog.mode}
           subscription={dialog.subscription}

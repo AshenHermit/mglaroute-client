@@ -1,7 +1,14 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import "../../test-setup";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "./collapsible";
 import { Dialog } from "./dialog";
 import { Switch } from "./switch";
+import { UnitInput } from "./unit-input";
 
 describe("ui primitives", () => {
   afterEach(cleanup);
@@ -47,5 +54,28 @@ describe("ui primitives", () => {
     expect(dialog.className).toContain("inset-0");
     expect(dialog.className).toContain("m-auto");
     expect(dialog.className).toContain("h-fit");
+  });
+
+  it("collapsible_toggles_details_and_unit_input_shows_suffix_outside_value", () => {
+    render(
+      <>
+        <Collapsible>
+          <CollapsibleTrigger>Details</CollapsibleTrigger>
+          <CollapsibleContent>Extra explanation</CollapsibleContent>
+        </Collapsible>
+        <UnitInput aria-label="Test timeout" value="5000" unit="ms" />
+      </>,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Details" });
+    expect(trigger.getAttribute("data-state")).toBe("closed");
+    expect(screen.queryByText("Extra explanation")).toBeNull();
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute("data-state")).toBe("open");
+    expect(screen.getByText("Extra explanation")).toBeTruthy();
+
+    const input = screen.getByRole("spinbutton", { name: "Test timeout" }) as HTMLInputElement;
+    expect(input.value).toBe("5000");
+    expect(screen.getByText("ms")).toBeTruthy();
   });
 });

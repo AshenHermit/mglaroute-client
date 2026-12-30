@@ -153,6 +153,23 @@ describe("useUpdateCheck", () => {
     expect(mocks.setNotice).toHaveBeenCalledWith("Update available: 0.2.0");
   });
 
+  it("exposes a manual check that shares the same update_check path", async () => {
+    mockedInvoke.mockResolvedValue(info);
+
+    const { result } = renderHook(() => useUpdateCheck());
+    expect(mockedInvoke).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      expect(await result.current()).toEqual(info);
+    });
+
+    expect(mockedInvoke).toHaveBeenCalledTimes(1);
+    expect(mockedInvoke).toHaveBeenCalledWith("update_check");
+    expect(mocks.setUpdate).toHaveBeenCalledWith(info);
+    expect(mocks.setNotice).toHaveBeenCalledTimes(1);
+    expect(mocks.setNotice).toHaveBeenCalledWith("Update available: 0.2.0");
+  });
+
   it("announces a different version when a newer one appears", async () => {
     mockedInvoke.mockResolvedValueOnce(info).mockResolvedValueOnce({ ...info, version: "0.3.0" });
 

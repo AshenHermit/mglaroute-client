@@ -1,5 +1,6 @@
 import type { RoutingProfile, RoutingRule } from "@mglaroute/contracts";
 import { useCallback, useEffect, useState } from "react";
+import { useForm } from "react-hook-form";
 import { Button } from "../../components/ui/button";
 import {
   Carousel,
@@ -115,10 +116,16 @@ export function RoutingProfileDialog({
   onSaved,
 }: RoutingProfileDialogProps) {
   const setNotice = useAppStore((store) => store.setNotice);
-  const [name, setName] = useState(() => profile?.name ?? "");
-  const [catchAllOutbound, setCatchAllOutbound] = useState<CatchAllOutbound>(
-    () => profile?.catchAllOutbound ?? "proxy",
-  );
+  const {
+    register,
+    handleSubmit,
+    formState: { isDirty },
+  } = useForm<{ name: string; catchAllOutbound: CatchAllOutbound }>({
+    defaultValues: {
+      name: profile?.name ?? "",
+      catchAllOutbound: profile?.catchAllOutbound ?? "proxy",
+    },
+  });
   const [drafts, setDrafts] = useState<RuleDraft[]>([]);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -212,8 +219,10 @@ export function RoutingProfileDialog({
     }
   };
 
-  const save = async () => {
-    const trimmedName = name.trim();
+  const canSubmit = isDirty;
+
+  const save = handleSubmit(async ({ name: profileName, catchAllOutbound: catchAll }) => {
+    const trimmedName = profileName.trim();
     if (!trimmedName) {
       setError("Enter a profile name.");
       return;
@@ -227,7 +236,7 @@ export function RoutingProfileDialog({
         await invoke("routing_profile_update", {
           id: profile.id,
           name: trimmedName,
-          catchAllOutbound,
+          catchAllOutbound: catchAll,
         });
         for (const rule of await invoke("routing_rule_list", {
           profileId: profile.id,
@@ -244,7 +253,7 @@ export function RoutingProfileDialog({
         profileId = (
           await invoke("routing_profile_create", {
             name: trimmedName,
-            catchAllOutbound,
+            catchAllOutbound: catchAll,
           })
         ).id;
       }
@@ -289,7 +298,7 @@ export function RoutingProfileDialog({
     } finally {
       setSaving(false);
     }
-  };
+  });
 
   const ruleSwitch = (draft: RuleDraft, index: number) => (
     <Switch
@@ -326,10 +335,9 @@ export function RoutingProfileDialog({
         <Input
           id="routing-profile-name"
           aria-label="Profile name"
-          value={name}
           placeholder="Critical services"
           disabled={saving}
-          onChange={(event) => setName(event.target.value)}
+          {...register("name")}
         />
         <label htmlFor="routing-profile-catch-all" className="text-sm font-medium">
           Default outbound (catch-all)
@@ -337,11 +345,8 @@ export function RoutingProfileDialog({
         <Select
           id="routing-profile-catch-all"
           aria-label="Catch-all outbound"
-          value={catchAllOutbound}
           disabled={saving}
-          onChange={(event) =>
-            setCatchAllOutbound(event.target.value as CatchAllOutbound)
-          }
+          {...register("catchAllOutbound")}
         >
           {CATCH_ALL_OUTBOUNDS.map((outbound) => (
             <option key={outbound} value={outbound}>
@@ -514,6 +519,7 @@ export function RoutingProfileDialog({
         </Button>
         <Button
           data-testid="save-routing-profile"
+          variant={canSubmit ? "primary" : "secondary"}
           onClick={() => void save()}
           disabled={saving}
         >

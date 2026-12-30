@@ -15,6 +15,9 @@ pub struct SettingsPayload {
     pub test_current_server_enabled: bool,
     pub test_current_server_interval_seconds: i64,
     pub test_timeout_ms: i64,
+    pub probe_core_retries: i64,
+    pub probe_retry_delay_ms: i64,
+    pub xray_startup_timeout_ms: i64,
     pub service_probe_body_bytes: i64,
     pub service_success_status_codes: String,
     #[serde(rename = "serviceDeepProbeEnabled")]
@@ -45,6 +48,9 @@ impl From<Settings> for SettingsPayload {
             test_current_server_enabled: value.test_current_server_enabled,
             test_current_server_interval_seconds: value.test_current_server_interval_seconds,
             test_timeout_ms: value.test_timeout_ms,
+            probe_core_retries: value.probe_core_retries,
+            probe_retry_delay_ms: value.probe_retry_delay_ms,
+            xray_startup_timeout_ms: value.xray_startup_timeout_ms,
             service_probe_body_bytes: value.service_probe_body_bytes,
             service_success_status_codes: value.service_success_status_codes,
             service_probe_deep_enabled: value.service_probe_deep_enabled,
@@ -91,6 +97,9 @@ pub async fn settings_update(
     test_current_server_enabled: Option<bool>,
     test_current_server_interval_seconds: Option<i64>,
     test_timeout_ms: Option<i64>,
+    probe_core_retries: Option<i64>,
+    probe_retry_delay_ms: Option<i64>,
+    xray_startup_timeout_ms: Option<i64>,
     service_probe_body_bytes: Option<i64>,
     service_success_status_codes: Option<String>,
     service_deep_probe_enabled: Option<bool>,
@@ -118,6 +127,9 @@ pub async fn settings_update(
         test_current_server_enabled,
         test_current_server_interval_seconds,
         test_timeout_ms,
+        probe_core_retries,
+        probe_retry_delay_ms,
+        xray_startup_timeout_ms,
         service_probe_body_bytes,
         service_success_status_codes,
         service_deep_probe_enabled,
@@ -149,6 +161,9 @@ pub(crate) async fn settings_update_impl(
     test_current_server_enabled: Option<bool>,
     test_current_server_interval_seconds: Option<i64>,
     test_timeout_ms: Option<i64>,
+    probe_core_retries: Option<i64>,
+    probe_retry_delay_ms: Option<i64>,
+    xray_startup_timeout_ms: Option<i64>,
     service_probe_body_bytes: Option<i64>,
     service_success_status_codes: Option<String>,
     service_deep_probe_enabled: Option<bool>,
@@ -196,6 +211,12 @@ pub(crate) async fn settings_update_impl(
     }
     validate_connection_host(connection_host.as_deref())?;
     validate_remote_dns_servers(remote_dns_servers.as_deref())?;
+    if probe_core_retries.is_some_and(|value| !(0..=10).contains(&value))
+        || probe_retry_delay_ms.is_some_and(|value| !(0..=10_000).contains(&value))
+        || xray_startup_timeout_ms.is_some_and(|value| !(100..=60_000).contains(&value))
+    {
+        return Err(CommandError::InvalidInput);
+    }
 
     let mut value = {
         let conn = state.inner.conn.lock().await;
@@ -222,6 +243,15 @@ pub(crate) async fn settings_update_impl(
     }
     if let Some(input) = test_timeout_ms {
         value.test_timeout_ms = input;
+    }
+    if let Some(input) = probe_core_retries {
+        value.probe_core_retries = input;
+    }
+    if let Some(input) = probe_retry_delay_ms {
+        value.probe_retry_delay_ms = input;
+    }
+    if let Some(input) = xray_startup_timeout_ms {
+        value.xray_startup_timeout_ms = input;
     }
     if let Some(input) = service_probe_body_bytes {
         value.service_probe_body_bytes = clamp_service_probe_body_bytes(input);
@@ -511,6 +541,9 @@ mod tests {
         assert!(actual.contains("reconnectFailedTestThreshold"));
         assert!(actual.contains("reconnectRecoveryThreshold"));
         assert!(actual.contains("reconnectSwitchToleranceMs"));
+        assert!(actual.contains("probeCoreRetries"));
+        assert!(actual.contains("probeRetryDelayMs"));
+        assert!(actual.contains("xrayStartupTimeoutMs"));
     }
 
     #[test]
