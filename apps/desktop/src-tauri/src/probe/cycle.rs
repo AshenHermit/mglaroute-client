@@ -27,14 +27,16 @@ use crate::service_profiles::decode_test_urls;
 use crate::storage::models::{Profile, ServiceProfile, Settings};
 use crate::storage::repos::{profile_repo, service_profile_repo};
 
-/// A temporary core must accept its loopback inbound before probing starts.
+/// Default startup timeout for a temporary core accepting its loopback inbound.
+/// Runtime value comes from `settings.xray_startup_timeout_ms`.
 pub const XRAY_STARTUP_TIMEOUT_MS: u64 = 2000;
 
-/// Infrastructure retry count for a failed core startup (port timeout, spawn
-/// error). Network-level results are never retried.
-const PROBE_CORE_RETRIES: usize = 2;
-/// Delay between startup retries.
-const PROBE_RETRY_DELAY_MS: u64 = 200;
+/// Default infrastructure retry count for a failed core startup (port timeout,
+/// spawn error). Network-level results are never retried. Runtime value comes
+/// from `settings.probe_core_retries`.
+pub const PROBE_CORE_RETRIES: usize = 2;
+/// Default delay between startup retries (`settings.probe_retry_delay_ms`).
+pub const PROBE_RETRY_DELAY_MS: u64 = 200;
 /// Gap between the two status-only ping GETs.
 const PROBE_PING_GAP_MS: u64 = 100;
 
@@ -323,6 +325,8 @@ async fn start_session_with_retry(
     profile: &Profile,
     settings: &Settings,
     ctx: ProbeContext<'_>,
+    max_retries: usize,
+    retry_delay: Duration,
 ) -> Result<Option<Box<dyn ProbeSession>>> {
     let mut attempt = 0;
     loop {
@@ -341,11 +345,11 @@ async fn start_session_with_retry(
             Some(Err(ProbeError::Cancelled)) => return Ok(None),
             Some(Err(error)) => {
                 attempt += 1;
-                if attempt > PROBE_CORE_RETRIES || *ctx.cancel.borrow() {
+                if attempt > max_retries || *ctx.cancel.borrow() {
                     return Err(error);
                 }
                 crate::logging::debug_error("probe_core_retry", &error);
-                tokio::time::sleep(Duration::from_millis(PROBE_RETRY_DELAY_MS)).await;
+                tokio::time::sleep(retry_delay).await;
             }
         }
     }
@@ -395,7 +399,9 @@ async fn run_staged_profile<'a>(
         service_results: Vec::new(),
         ..Default::default()
     });
-    let mut session = match start_session_with_retry(transport, profile, settings, ctx).await {
+    let max_retries = settings.probe_core_retries as usize;
+    let retry_delay = Duration::from_millis(settings.probe_retry_delay_ms as u64);
+    let mut session = match start_session_with_retry(transport, profile, settings, ctx, max_retries, retry_delay).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return WaveOutcome {
@@ -798,6 +804,7 @@ impl Drop for CoreSession {
 
 async fn start_core_session(
     profile: &Profile,
+    settings: &Settings,
     ctx: ProbeContext<'_>,
 ) -> Result<Option<Box<dyn ProbeSession>>> {
     if *ctx.cancel.borrow() {
@@ -839,7 +846,7 @@ async fn start_core_session(
 
     let startup: Result<()> = async {
         files.write_pid(guard.id())?;
-        wait_for_port(port, Duration::from_millis(XRAY_STARTUP_TIMEOUT_MS))?;
+        wait_for_port(port, Duration::from_millis(settings.xray_startup_timeout_ms as u64))?;
         Ok(())
     }
     .await;
@@ -869,11 +876,11 @@ impl ProbeTransport for XrayProbeTransport {
     fn start_session<'a>(
         &'a self,
         profile: &'a Profile,
-        _settings: &'a Settings,
+        settings: &'a Settings,
         ctx: ProbeContext<'a>,
     ) -> StageFuture<'a, Box<dyn ProbeSession>> {
         Box::pin(async move {
-            match start_core_session(profile, ctx).await? {
+            match start_core_session(profile, settings, ctx).await? {
                 Some(session) => Ok(session),
                 None => Err(ProbeError::Cancelled),
             }
@@ -2294,6 +2301,8 @@ mod tests {
         let services = service_profile_repo::list_enabled(&conn).expect("list services");
         let settings = Settings {
             test_concurrency: 1,
+            probe_core_retries: PROBE_CORE_RETRIES as i64,
+            probe_retry_delay_ms: 0,
             ..Settings::default()
         };
         let transport = RetryTransport {

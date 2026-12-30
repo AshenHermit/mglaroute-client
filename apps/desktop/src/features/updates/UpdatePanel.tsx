@@ -1,7 +1,9 @@
+import { useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
 import { CommandInvocationError, invoke } from "../../lib/invoke";
 import { useAppStore } from "../../stores/app.store";
+import { useUpdateCheck } from "./use-update-check";
 
 /**
  * Latest-release card. Checking stays in `useUpdateCheck`; this panel only
@@ -15,6 +17,21 @@ export function UpdatePanel() {
   const clientVersion = useAppStore((store) => store.clientVersion);
   const setUpdateInstalling = useAppStore((store) => store.setUpdateInstalling);
   const setNotice = useAppStore((store) => store.setNotice);
+  const checkNow = useUpdateCheck();
+  const [checking, setChecking] = useState(false);
+  const busy = updateInstalling;
+
+  const manualCheck = async () => {
+    setChecking(true);
+    try {
+      const info = await checkNow();
+      if (info === null && useAppStore.getState().update === null) {
+        setNotice("No update found or check failed");
+      }
+    } finally {
+      setChecking(false);
+    }
+  };
 
   if (!update) {
     return (
@@ -23,17 +40,15 @@ export function UpdatePanel() {
           <CardTitle>Updates</CardTitle>
         </CardHeader>
         <CardContent className="overflow-y-auto max-h-full">
-          <p className="text-sm text-muted-foreground">Current version {clientVersion ?? "—"}</p>
-          <p className="text-sm text-muted-foreground">No update available</p>
+          <p className="text-sm text-muted-foreground">Current version {clientVersion ?? "-"}</p>
+          <p className="text-sm text-muted-foreground">No update found or check failed</p>
+          <Button className="mt-3" disabled={checking || busy} onClick={() => void manualCheck()}>
+            {checking ? "Checking…" : "Check for updates"}
+          </Button>
         </CardContent>
       </Card>
     );
   }
-
-  // Only the synchronous installing flag gates the button: the store keeps
-  // terminal progress events (including `done`) and never clears them, so a
-  // stale progress line must not strand retry after a failed install.
-  const busy = updateInstalling;
 
   const perform = async (
     action: () => Promise<unknown>,
@@ -64,7 +79,10 @@ export function UpdatePanel() {
         <CardTitle>Updates</CardTitle>
       </CardHeader>
       <CardContent>
-        <p className="text-sm text-muted-foreground">Current version {clientVersion ?? "—"}</p>
+        <Button className="mb-3" disabled={checking || busy} onClick={() => void manualCheck()}>
+          {checking ? "Checking…" : "Check for updates"}
+        </Button>
+        <p className="text-sm text-muted-foreground">Current version {clientVersion ?? "-"}</p>
         <p className="text-sm font-medium">Version {update.version}</p>
         {update.notes && <p className="mt-1 text-sm text-muted-foreground">{update.notes}</p>}
         {updateProgress && (

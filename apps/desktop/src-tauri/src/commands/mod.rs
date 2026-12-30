@@ -4215,8 +4215,10 @@ mod tests {
                            ping: Option<String>| {
             settings_update_impl(
                 &state,
-                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None, ping, None, None, None, host, dns_enabled, dns_servers,
+                None, None, None, None, None, None, None, None,
+                None, None, None, // probe_core_retries, probe_retry_delay_ms, xray_startup_timeout_ms
+                None, None, None, None, None, None, None, None, None,
+                ping, None, None, None, host, dns_enabled, dns_servers,
             )
         };
 
@@ -4319,8 +4321,10 @@ mod tests {
 
         let error = settings_update_impl(
             &state,
-            None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-            None, None, None, None, None, None, None, Some("0.0.0.0".to_string()), None, None,
+            None, None, None, None, None, None, None, None,
+            None, None, None, // probe_core_retries, probe_retry_delay_ms, xray_startup_timeout_ms
+            None, None, None, None, None, None, None, None, None, None, None, None, None,
+            Some("0.0.0.0".to_string()), None, None,
         )
         .await
         .expect_err("swap failure must surface");

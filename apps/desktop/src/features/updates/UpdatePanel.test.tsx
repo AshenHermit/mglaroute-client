@@ -1,6 +1,7 @@
 import type { UpdateInfo } from "@mglaroute/contracts";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../../test-setup";
 
 vi.mock("../../lib/invoke", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/invoke")>();
@@ -56,8 +57,9 @@ describe("UpdatePanel", () => {
 
     render(<UpdatePanel />);
 
-    expect(screen.getByText("No update available")).toBeTruthy();
+    expect(screen.getByText("No update found or check failed")).toBeTruthy();
     expect(screen.getByText("Current version 0.2.2")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /install|release/i })).toBeNull();
   });
 
@@ -193,5 +195,40 @@ describe("UpdatePanel", () => {
     await waitFor(() => expect(useAppStore.getState().notice).toBe(installFailureNotice));
     expect(useAppStore.getState().updateInstalling).toBe(false);
     expect(install.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("runs a manual update_check and announces a found release", async () => {
+    const pending = deferred<UpdateInfo | null>();
+    mockedInvoke.mockReturnValueOnce(pending.promise as never);
+
+    render(<UpdatePanel />);
+    const check = screen.getByRole("button", { name: "Check for updates" });
+    fireEvent.click(check);
+
+    expect(mockedInvoke).toHaveBeenCalledWith("update_check");
+    expect(check.hasAttribute("disabled")).toBe(true);
+    expect(screen.getByText("Checking…")).toBeTruthy();
+
+    await act(async () => {
+      pending.resolve(info);
+      await pending.promise;
+    });
+
+    expect(useAppStore.getState().update).toEqual(info);
+    expect(useAppStore.getState().notice).toBe("Update available: 0.2.0");
+    expect(screen.getByRole("button", { name: "Install update" })).toBeTruthy();
+  });
+
+  it("keeps the neutral message when a manual check fails", async () => {
+    mockedInvoke.mockRejectedValueOnce(new Error("raw network error"));
+
+    render(<UpdatePanel />);
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates" }));
+
+    await waitFor(() =>
+      expect(screen.getByText("No update found or check failed")).toBeTruthy(),
+    );
+    expect(useAppStore.getState().notice).toBe("No update found or check failed");
+    expect(screen.queryByText(/raw network error/)).toBeNull();
   });
 });

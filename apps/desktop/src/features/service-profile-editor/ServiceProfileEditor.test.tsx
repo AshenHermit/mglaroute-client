@@ -62,10 +62,16 @@ describe("ServiceProfileEditor", () => {
   it("opens add dialog and saves a rich profile", async () => {
     render(<ServiceProfileEditor />);
     fireEvent.click(screen.getByTestId("open-add-profile"));
+    const save = screen.getByTestId("save-service-profile") as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(save.className).toContain("bg-muted");
     fireEvent.change(screen.getByTestId("profile-name"), { target: { value: "Test" } });
+    expect(save.disabled).toBe(true);
     fireEvent.change(screen.getByTestId("service-url-0"), {
       target: { value: "https://a.example" },
     });
+    expect(save.disabled).toBe(false);
+    expect(save.className).toContain("bg-primary");
     fireEvent.click(screen.getByTestId("save-service-profile"));
     await waitFor(() => {
       expect(mockedInvoke).toHaveBeenCalledWith("service_profile_create", {

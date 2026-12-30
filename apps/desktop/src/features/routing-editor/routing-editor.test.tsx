@@ -370,8 +370,22 @@ describe("RoutingEditor", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
+  it("keeps Save changes secondary and disabled until an edit field changes", async () => {
+    await openEdit();
+    await waitFor(() =>
+      expect(within(screen.getByRole("dialog")).getByRole("list", { name: "Rules" })).toBeTruthy(),
+    );
+    const save = screen.getByTestId("save-routing-profile") as HTMLButtonElement;
+    expect(save.className).toContain("bg-muted");
+
+    fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "Renamed" } });
+    expect(save.className).toContain("bg-primary");
+  });
+
   it("requires a name and allows zero rules", async () => {
     await openAdd();
+    const save = screen.getByTestId("save-routing-profile") as HTMLButtonElement;
+    expect(save.className).toContain("bg-muted");
 
     fireEvent.click(screen.getByTestId("save-routing-profile"));
     expect(await screen.findByText("Enter a profile name.")).toBeTruthy();
@@ -380,6 +394,7 @@ describe("RoutingEditor", () => {
     fireEvent.change(screen.getByLabelText("Profile name"), {
       target: { value: "Empty" },
     });
+    expect(save.className).toContain("bg-primary");
     fireEvent.click(screen.getByTestId("save-routing-profile"));
 
     await waitFor(() =>

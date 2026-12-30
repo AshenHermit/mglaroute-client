@@ -294,6 +294,21 @@ use the per-profile generated credentials, which have no UI display.
 Spec: `docs/backlog/2026-12-29-connection-host-remote-dns-ready-spec.md`.
 Plan: `docs/superpowers/plans/2026-12-29-connection-host-remote-dns.md`.
 
+UI comfort settings pass implemented: numeric settings inputs show visible inline
+units (General, Subscriptions refetch/feed limit, Service profile body bytes);
+General Settings exposes `probeCoreRetries` (default `2`, `0..=10`),
+`probeRetryDelayMs` (default `200`, `0..=10000`) and `xrayStartupTimeoutMs`
+(default `2000`, `100..=60000`) persisted via `PRAGMA user_version = 14`
+(v13→v14 additive columns), read by `probe::cycle` startup/retry paths. General
+Settings rows carry a Collapsible `Details` explanation (default, range, effect,
+warnings); Updates tab has a manual `Check for updates` button sharing
+`useUpdateCheck`, showing neutral `No update found or check failed` on `null`.
+`SettingsForm`, `SubscriptionDialog`, `RoutingProfileDialog` and
+`ServiceProfileDialog` use `react-hook-form` with dirty-aware primary Save/Add
+buttons and `reset` on load/save/immediate-persist; 41-command registry unchanged.
+Spec: `docs/backlog/2026-12-30-ui-comfort-settings-ready-spec.md`.
+Plan: `docs/superpowers/plans/2026-12-30-ui-comfort-settings.md`.
+
 ## Stack (fixed by operator)
 
 - pnpm workspace + Nx. Node 22+.

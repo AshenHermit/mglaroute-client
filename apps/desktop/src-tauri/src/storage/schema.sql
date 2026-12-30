@@ -1,4 +1,4 @@
-PRAGMA user_version = 13;
+PRAGMA user_version = 14;
 
 CREATE TABLE IF NOT EXISTS subscriptions (
     id TEXT PRIMARY KEY,
@@ -87,6 +87,9 @@ CREATE TABLE IF NOT EXISTS settings (
     test_current_server_enabled INTEGER NOT NULL DEFAULT 0,
     test_current_server_interval_seconds INTEGER NOT NULL DEFAULT 30,
     test_timeout_ms INTEGER NOT NULL DEFAULT 5000,
+    probe_core_retries INTEGER NOT NULL DEFAULT 2,
+    probe_retry_delay_ms INTEGER NOT NULL DEFAULT 200,
+    xray_startup_timeout_ms INTEGER NOT NULL DEFAULT 2000,
     service_probe_body_bytes INTEGER NOT NULL DEFAULT 32768,
     service_success_status_codes TEXT NOT NULL DEFAULT '',
     service_probe_deep_enabled INTEGER NOT NULL DEFAULT 1,

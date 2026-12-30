@@ -43,6 +43,26 @@ describe("SubscriptionDialog", () => {
     useAppStore.setState({ notice: null });
   });
 
+  it("keeps Save changes secondary and disabled until an edit field changes", async () => {
+    render(
+      <SubscriptionDialog
+        open
+        mode="edit"
+        subscription={subscription}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const dialog = within(screen.getByRole("dialog"));
+    const save = dialog.getByRole("button", { name: "Save changes" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    expect(save.className).toContain("bg-muted");
+
+    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "Renamed" } });
+    expect(save.disabled).toBe(false);
+    expect(save.className).toContain("bg-primary");
+  });
+
   it("edits name and URL without touching enabled or interval", async () => {
     mockedInvoke.mockImplementation(async (command) => {
       if (command === "subscription_update") {
@@ -256,13 +276,18 @@ describe("SubscriptionDialog", () => {
       />,
     );
     const dialog = within(screen.getByRole("dialog"));
-    fireEvent.click(dialog.getByRole("button", { name: "Add subscription" }));
+    const add = dialog.getByRole("button", { name: "Add subscription" }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    expect(add.className).toContain("bg-muted");
+    fireEvent.click(add);
     expect(mockedInvoke).not.toHaveBeenCalled();
-    expect(useAppStore.getState().notice).toContain("Subscription URL is required");
+    expect(useAppStore.getState().notice).toBeNull();
 
     fireEvent.change(dialog.getByLabelText("Subscription URL"), {
       target: { value: "https://feed.example/sub" },
     });
+    expect(add.disabled).toBe(false);
+    expect(add.className).toContain("bg-primary");
     fireEvent.click(dialog.getByRole("button", { name: "Add subscription" }));
     await waitFor(() =>
       expect(mockedInvoke).toHaveBeenCalledWith("subscription_add", {
