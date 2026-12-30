@@ -145,6 +145,39 @@ impl ProxyBackend for WindowsProxy {
             Err(ProxyError::Unsupported)
         }
     }
+
+    fn clear(&self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            // v2rayN UnsetProxy parity: set per-connection WinInet flags to
+            // PROXY_TYPE_DIRECT for the LAN connection, then empty all four
+            // HKCU values as the fallback path does. A registry-only write
+            // cannot clear a stale INTERNET_PER_CONN_OPTIONS entry left by
+            // another proxy tool, which is why the WinInet API call matters.
+            clear_per_connection();
+            set_proxy(&PreviousProxy::Direct)?;
+            refresh()?;
+
+            if let Some(path) = &self.state_file {
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let mut connected = self
+                .connected
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *connected = false;
+            self.capture.reset();
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Err(ProxyError::Unsupported)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -216,8 +249,12 @@ unsafe fn write_key(
 ) -> Result<()> {
     match previous {
         PreviousProxy::Direct => {
+            // Match v2rayN SetProxyFallback: write empty strings for all proxy
+            // values, not just ProxyEnable=0.
             set_dword(key, VALUE_ENABLE, 0)?;
-            delete_value(key, VALUE_AUTO_CONFIG);
+            set_string(key, VALUE_SERVER, "")?;
+            set_string(key, VALUE_OVERRIDE, "")?;
+            set_string(key, VALUE_AUTO_CONFIG, "")?;
         }
         PreviousProxy::Pac(url) => {
             set_dword(key, VALUE_ENABLE, 0)?;
@@ -234,6 +271,38 @@ unsafe fn write_key(
         }
     }
     Ok(())
+}
+
+/// Clear per-connection WinInet proxy options for the LAN connection.
+/// Mirrors v2rayN `SetConnectionProxy(..., type=1)`: one option,
+/// `INTERNET_PER_CONN_FLAGS = PROXY_TYPE_DIRECT`. Never fails the clear;
+/// registry cleanup still runs if WinInet has no connections to reset.
+/// RAS-entry iteration remains out of scope (see module header).
+#[cfg(windows)]
+fn clear_per_connection() {
+    use windows_sys::Win32::Networking::WinInet::{
+        InternetSetOptionW, INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_PER_CONN_FLAGS,
+        INTERNET_PER_CONN_OPTIONW, INTERNET_PER_CONN_OPTION_LISTW, PROXY_TYPE_DIRECT,
+    };
+
+    let mut option: INTERNET_PER_CONN_OPTIONW = unsafe { std::mem::zeroed() };
+    option.dwOption = INTERNET_PER_CONN_FLAGS;
+    option.Value.dwValue = PROXY_TYPE_DIRECT;
+    let mut options = INTERNET_PER_CONN_OPTION_LISTW {
+        dwSize: std::mem::size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+        pszConnection: std::ptr::null_mut(),
+        dwOptionCount: 1,
+        dwOptionError: 0,
+        pOptions: &mut option,
+    };
+    unsafe {
+        InternetSetOptionW(
+            std::ptr::null(),
+            INTERNET_OPTION_PER_CONNECTION_OPTION,
+            &mut options as *mut _ as *const std::ffi::c_void,
+            std::mem::size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+        );
+    }
 }
 
 /// Broadcast the WinInet settings change so open applications pick it up.
@@ -390,8 +459,6 @@ unsafe fn set_string(
     }
 }
 
-/// Missing value is expected in Direct mode; all other failures are ignored
-/// too because a leftover `AutoConfigURL` does not affect `ProxyEnable=1`.
 #[cfg(windows)]
 unsafe fn delete_value(key: windows_sys::Win32::System::Registry::HKEY, name: &str) {
     use windows_sys::Win32::System::Registry::RegDeleteValueW;

@@ -272,6 +272,10 @@ impl ProxyBackend for LinuxProxy {
             Err(ProxyError::Unsupported)
         }
     }
+
+    fn clear(&self) -> Result<()> {
+        self.restore(&PreviousProxy::Direct)
+    }
 }
 
 /// Read the environment into the shared [`PreviousProxy`] shape.

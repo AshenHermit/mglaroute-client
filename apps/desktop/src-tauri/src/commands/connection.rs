@@ -460,8 +460,28 @@ pub(crate) async fn connect_impl(
             None
         } else {
             let current = {
-                let runtime = state.inner.runtime.lock().await;
-                runtime.proxy.current()
+                let mut runtime = state.inner.runtime.lock().await;
+                let mut observed = runtime.proxy.current();
+                // A previous process may have died before restoring the system
+                // proxy, leaving our own loopback relay address in WinInet/env.
+                // Clear that stranded proxy before capturing the real previous
+                // state; never clear an unrelated user proxy. A failed clear
+                // aborts connect instead of capturing the broken proxy.
+                let mut clear_error = None;
+                if let Ok(ref current) = observed {
+                    let stale_state = state.inner.config_dir.join("proxy_previous.json").exists();
+                    if stale_state && is_stranded_local_proxy(current) {
+                        if let Err(error) = clear_stranded_proxy(state, &mut runtime) {
+                            clear_error = Some(error);
+                        } else {
+                            observed = runtime.proxy.current();
+                        }
+                    }
+                }
+                match clear_error {
+                    Some(error) => Err(error),
+                    None => observed,
+                }
             };
             match current {
                 Ok(current) => Some(current),
@@ -696,6 +716,105 @@ pub async fn connection_disconnect(
     // so the recovery loop can never resurrect a manual stop.
     state.set_desired_connected(false);
     disconnect_impl(&state).await
+}
+
+/// True when a captured system proxy points at a loopback proxy. The auth
+/// relay uses an ephemeral port, so a stranded proxy cannot be matched against
+/// `local_proxy_port`; only a stale `proxy_previous.json` can confirm it is
+/// ours. Never clear an unrelated user loopback proxy.
+#[cfg(test)]
+pub(crate) fn is_stranded_local_proxy_for_test(
+    previous: &crate::platform::proxy::PreviousProxy,
+) -> bool {
+    is_stranded_local_proxy(previous)
+}
+
+fn is_stranded_local_proxy(previous: &crate::platform::proxy::PreviousProxy) -> bool {
+    use crate::platform::proxy::PreviousProxy;
+
+    let PreviousProxy::Manual { server, .. } = previous else {
+        return false;
+    };
+    let (host, server_port) = match server.rsplit_once(':') {
+        Some((host, port)) => (host, port),
+        None => return false,
+    };
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    server_port.parse::<u16>().is_ok()
+}
+
+/// Clear a stranded proxy using the connection slot's backend. Deletes the
+/// stale `proxy_previous.json` so `bootstrap` cannot re-apply it on restart.
+fn clear_stranded_proxy(
+    state: &AppState,
+    runtime: &mut super::RuntimeState,
+) -> Result<(), crate::platform::proxy::ProxyError> {
+    runtime.proxy.clear()?;
+    let path = state.inner.config_dir.join("proxy_previous.json");
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Explicit "Clear system proxy" escape hatch (v2rayN parity). Takes the
+/// connection permit; when connected, tears down first so no live core or relay
+/// can re-apply our proxy. Deletes `proxy_previous.json` so startup restore
+/// cannot resurrect a stale proxy.
+pub(crate) async fn system_proxy_clear_impl(state: &AppState) -> Result<(), CommandError> {
+    let _permit = state.connection_permit()?;
+    state.set_desired_connected(false);
+    let live = {
+        let runtime = state.inner.runtime.lock().await;
+        !matches!(
+            runtime.connection.status,
+            ConnectionStatus::Disconnected | ConnectionStatus::Faulted
+        )
+    };
+    let mut teardown_failed = false;
+    if live {
+        if disconnect_impl(&state).await.is_err() {
+            teardown_failed = true;
+        }
+    }
+    // Always attempt the clear, even if core stop or proxy restore failed.
+    // Leave captured ownership on `runtime.previous` for a later retry if
+    // clearing fails, so exit/startup restore can still recover the user proxy.
+    let mut runtime = state.inner.runtime.lock().await;
+    let cleared = runtime.proxy.clear();
+    let path = state.inner.config_dir.join("proxy_previous.json");
+    let removed = match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    if cleared.is_err() || !removed {
+        return Err(CommandError::Proxy);
+    }
+    runtime.previous = None;
+    runtime.auth_relay = None;
+    state.clear_manual_profile();
+    state.reset_sample_streak();
+    state.cancel_current_probe();
+    runtime.connection = ConnectionStatePayload {
+        status: ConnectionStatus::Disconnected,
+        profile_id: None,
+        proxy_port: None,
+    };
+    emit_connection(&runtime.connection);
+    if teardown_failed {
+        return Err(CommandError::Core);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn system_proxy_clear(state: State<'_, AppState>) -> Result<(), CommandError> {
+    system_proxy_clear_impl(&state).await
 }
 
 #[cfg(test)]

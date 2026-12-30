@@ -37,7 +37,7 @@ pub mod subscription;
 pub mod update;
 pub mod version;
 
-pub use connection::{connection_connect, connection_disconnect, connection_status};
+pub use connection::{connection_connect, connection_disconnect, connection_status, system_proxy_clear};
 pub use feed::feed_services;
 pub(crate) use platform::{
     anti_dpi_start, anti_dpi_status, anti_dpi_stop, bootstrap, child_exit_watch, platform_info,
@@ -348,6 +348,7 @@ struct AppStateInner {
     current_probe_guard: MutationGuard,
     mutation_guard: MutationGuard,
     runtime: Mutex<RuntimeState>,
+    /// App-data dir holding `proxy_previous.json` for crash/startup restore.
     config_dir: PathBuf,
     /// Directory holding bundled geoip/geosite dat files (and, on Android, the
     /// staged xray binaries). Sent to xray via `XRAY_LOCATION_ASSET`; `None`
@@ -891,7 +892,9 @@ mod tests {
             Err(crate::platform::proxy::ProxyError::Unsupported)
         ));
     }
-    use crate::commands::connection::{connect_impl, select_connect_profile};
+    use crate::commands::connection::{
+        connect_impl, select_connect_profile, system_proxy_clear_impl,
+    };
     use crate::commands::probe::{
         apply_reconnect, candidates, missing_server_target, switch_if_current_missing,
     };
@@ -1002,6 +1005,10 @@ mod tests {
         fn restore(&self, _previous: &PreviousProxy) -> std::result::Result<(), ProxyError> {
             Err(ProxyError::Unsupported)
         }
+
+        fn clear(&self) -> std::result::Result<(), ProxyError> {
+            self.restore(&PreviousProxy::Direct)
+        }
     }
 
     /// Observes restore calls and shares state with the launcher so a switch
@@ -1023,6 +1030,10 @@ mod tests {
         fn restore(&self, previous: &PreviousProxy) -> std::result::Result<(), ProxyError> {
             self.restores.fetch_add(1, Ordering::SeqCst);
             self.inner.restore(previous)
+        }
+
+        fn clear(&self) -> std::result::Result<(), ProxyError> {
+            self.inner.clear()
         }
     }
 
@@ -2184,6 +2195,54 @@ mod tests {
     }
 
     #[test]
+    fn system_proxy_clear_clears_backend_and_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy_previous.json");
+        std::fs::write(&path, "{}").unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let state = AppState::new(
+            conn,
+            dir.path().to_path_buf(),
+            Box::new(InMemoryProxy::new(PreviousProxy::Manual {
+                server: "127.0.0.1:10809".to_string(),
+                override_list: "<local>".to_string(),
+            })),
+            Box::new(FakeLauncher {
+                stopped: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        state.set_desired_connected(true);
+
+        futures::executor::block_on(system_proxy_clear_impl(&state)).unwrap();
+
+        assert!(!path.exists());
+        assert!(!state.desired_connected());
+        let runtime = futures::executor::block_on(state.inner.runtime.lock());
+        assert_eq!(runtime.proxy.current().unwrap(), PreviousProxy::Direct);
+        assert!(runtime.previous.is_none());
+        assert_eq!(runtime.connection.status, ConnectionStatus::Disconnected);
+    }
+
+    #[test]
+    fn stranded_loopback_proxy_is_detected_only_with_stale_state() {
+        let stranded = PreviousProxy::Manual {
+            server: "127.0.0.1:45001".to_string(),
+            override_list: String::new(),
+        };
+        assert!(crate::commands::connection::is_stranded_local_proxy_for_test(&stranded));
+        assert!(!crate::commands::connection::is_stranded_local_proxy_for_test(
+            &PreviousProxy::Manual {
+                server: "10.0.0.5:8080".to_string(),
+                override_list: String::new(),
+            }
+        ));
+        assert!(!crate::commands::connection::is_stranded_local_proxy_for_test(
+            &PreviousProxy::Direct
+        ));
+    }
+
+    #[test]
     fn command_names_registered() {
         // Constructing the generated handler proves every command is
         // registered; running a full Tauri app in a unit test would load the
@@ -2233,6 +2292,7 @@ mod tests {
                 "subscription_refresh",
                 "subscription_remove",
                 "subscription_update",
+                "system_proxy_clear",
                 "update_check",
                 "update_install",
                 "update_open_releases",

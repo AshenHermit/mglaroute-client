@@ -3,9 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import "../../test-setup";
 
-vi.mock("../../lib/invoke", () => ({ invoke: vi.fn() }));
+vi.mock("../../lib/invoke", () => ({ invoke: vi.fn(), commandErrorCode: vi.fn() }));
 
-import { invoke } from "../../lib/invoke";
+import { useAppStore } from "../../stores/app.store";
+import { commandErrorCode, invoke } from "../../lib/invoke";
 import { SettingsForm } from "./SettingsForm";
 
 const mockedInvoke = vi.mocked(invoke);
@@ -495,5 +496,37 @@ describe("SettingsForm", () => {
         }),
       ),
     );
+  });
+
+  it("clears the system proxy on demand and shows a safe notice", async () => {
+    render(<SettingsForm />);
+    await screen.findByRole("switch", { name: /auto refetch/i });
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear system proxy" }));
+
+    await waitFor(() =>
+      expect(mockedInvoke).toHaveBeenCalledWith("system_proxy_clear"),
+    );
+    await waitFor(() =>
+      expect(useAppStore.getState().notice).toBe("System proxy cleared"),
+    );
+  });
+
+  it("shows a safe busy notice when proxy clear hits connection_busy", async () => {
+    const busy = new Error("native text that must not reach UI");
+    vi.mocked(commandErrorCode).mockReturnValue("connection_busy");
+    mockedInvoke.mockImplementation(async (name) => {
+      if (name === "system_proxy_clear") throw busy;
+      return settings as never;
+    });
+    render(<SettingsForm />);
+    await screen.findByRole("switch", { name: /auto refetch/i });
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear system proxy" }));
+
+    await waitFor(() =>
+      expect(useAppStore.getState().notice).toBe("Connection operation in progress"),
+    );
+    expect(screen.queryByText(/native text/)).toBeNull();
   });
 });

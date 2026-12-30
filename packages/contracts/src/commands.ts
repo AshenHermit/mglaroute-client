@@ -147,6 +147,7 @@ export const COMMANDS = {
   connection_status: { args: EmptyArgsSchema, response: ConnectionStateSchema },
   connection_connect: { args: ConnectionConnectArgsSchema, response: ConnectionStateSchema },
   connection_disconnect: { args: EmptyArgsSchema, response: ConnectionStateSchema },
+  system_proxy_clear: { args: EmptyArgsSchema, response: OkSchema },
   feed_services: { args: EmptyArgsSchema, response: FeedServiceListSchema },
   platform_info: { args: EmptyArgsSchema, response: PlatformInfoSchema },
   anti_dpi_status: { args: EmptyArgsSchema, response: AntiDpiStatusSchema },

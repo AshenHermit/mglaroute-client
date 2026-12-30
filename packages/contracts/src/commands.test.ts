@@ -40,6 +40,7 @@ const EXPECTED_COMMAND_NAMES = [
   "subscription_refresh",
   "subscription_remove",
   "subscription_update",
+  "system_proxy_clear",
   "update_check",
   "update_install",
   "update_open_releases",

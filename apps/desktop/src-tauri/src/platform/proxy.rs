@@ -44,6 +44,9 @@ pub trait ProxyBackend {
     fn current(&self) -> Result<PreviousProxy>;
     fn apply(&self, server: &str, exclusions: &[String]) -> Result<()>;
     fn restore(&self, previous: &PreviousProxy) -> Result<()>;
+    /// Explicitly set "no proxy", clearing any leftover server/bypass/PAC
+    /// values. Unlike `restore`, this does not re-apply a captured state.
+    fn clear(&self) -> Result<()>;
 }
 
 /// WinInet `ProxyServer` value for a local xray `mixed` inbound.
@@ -171,6 +174,10 @@ impl ProxyBackend for InMemoryProxy {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *state = previous.clone();
         Ok(())
+    }
+
+    fn clear(&self) -> Result<()> {
+        self.restore(&PreviousProxy::Direct)
     }
 }
 
