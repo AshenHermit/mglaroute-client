@@ -195,6 +195,7 @@ export function SettingsForm() {
     control,
     handleSubmit,
     reset,
+    resetField,
     setValue,
     getValues,
     formState: { isDirty },
@@ -230,8 +231,8 @@ export function SettingsForm() {
       // Immediate toggles send only the toggled field so unsaved drafts stay
       // out of the partial patch; full Save sends the normalized snapshot.
       const saved = await invoke("settings_update", patch);
+      setSettings(saved);
       if (resetForm) {
-        setSettings(saved);
         reset(settingsToForm(saved));
       } else {
         for (const [key, value] of Object.entries(patch)) {
@@ -287,7 +288,11 @@ export function SettingsForm() {
     void persist(patch, false).then((success) => {
       if (!success) {
         setValue(field, before[field] as never, { shouldDirty: true });
+        return;
       }
+      // Immediate toggle is already persisted: make the saved value the new
+      // baseline so the Save button stays clean without touching other drafts.
+      resetField(field, { defaultValue: checked });
     });
   };
 
