@@ -59,30 +59,125 @@ pub fn validate_release_url(url: &str) -> bool {
         .is_some_and(|version| !version.is_empty())
 }
 
-/// True when `candidate` is a strict numeric component-wise newer release than
-/// `current`. Non-numeric or mismatched versions are never announced.
+/// Semver precedence key: numeric core (missing components count as 0) plus
+/// optional pre-release identifiers. Build metadata is ignored, per semver.
 #[cfg_attr(desktop, allow(dead_code))]
-fn is_newer(current: &str, candidate: &str) -> bool {
-    let parse = |value: &str| -> Option<Vec<u64>> {
-        let parts: Vec<_> = value.split('.').collect();
-        if parts.is_empty()
-            || parts
-                .iter()
-                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-        {
+#[derive(PartialEq, Eq)]
+enum VersionKey {
+    Release(Vec<u64>),
+    Pre(Vec<u64>, Vec<PreId>),
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+#[derive(PartialEq, Eq)]
+enum PreId {
+    Num(u64),
+    Alpha(String),
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+fn parse_version(value: &str) -> Option<VersionKey> {
+    let value = value.split('+').next()?;
+    // Parse numeric core (1..=3 components), then optional pre-release suffix
+    // introduced by `-` (semver) or `.` (dot-suffixed tags like `0.2.16.beta`).
+    let mut nums = Vec::with_capacity(3);
+    let mut rest = value;
+    loop {
+        let end = rest.find(|c: char| c == '.' || c == '-' || c == '+').unwrap_or(rest.len());
+        let part = &rest[..end];
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        parts.into_iter().map(|p| p.parse::<u64>().ok()).collect()
-    };
-    let (Some(current), Some(candidate)) = (parse(current), parse(candidate)) else {
-        return false;
-    };
-    for (c, n) in current.iter().zip(candidate.iter()) {
-        if c != n {
-            return c < n;
+        nums.push(part.parse::<u64>().ok()?);
+        rest = &rest[end..];
+        if rest.starts_with('.') && nums.len() < 3 {
+            rest = &rest[1..];
+            if rest.is_empty() {
+                return None;
+            }
+        } else {
+            break;
         }
     }
-    candidate.len() > current.len()
+    while nums.len() < 3 {
+        nums.push(0);
+    }
+    let pre = match rest.as_bytes().first() {
+        Some(b'-') => Some(&rest[1..]),
+        Some(b'.') => Some(&rest[1..]),
+        None => None,
+        Some(b'+') => None,
+        Some(_) => return None,
+    };
+    match pre {
+        None => Some(VersionKey::Release(nums)),
+        Some(pre) => {
+            if pre.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for id in pre.trim_end_matches('+').split('.') {
+                if id.is_empty()
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    ids.push(PreId::Num(id.parse::<u64>().ok()?));
+                } else {
+                    ids.push(PreId::Alpha(id.to_string()));
+                }
+            }
+            Some(VersionKey::Pre(nums, ids))
+        }
+    }
+}
+
+#[cfg_attr(desktop, allow(dead_code))]
+fn cmp_pre(a: &[PreId], b: &[PreId]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x, y) {
+            (PreId::Num(x), PreId::Num(y)) => x.cmp(y),
+            (PreId::Num(_), PreId::Alpha(_)) => Ordering::Less,
+            (PreId::Alpha(_), PreId::Num(_)) => Ordering::Greater,
+            (PreId::Alpha(x), PreId::Alpha(y)) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// True when `candidate` is a strictly newer semver release than `current`.
+/// Pre-release ordering follows semver (`0.2.16-beta` < `0.2.16`); build
+/// metadata is ignored. Malformed versions are never announced.
+#[cfg_attr(desktop, allow(dead_code))]
+fn is_newer(current: &str, candidate: &str) -> bool {
+    let (Some(current), Some(candidate)) = (parse_version(current), parse_version(candidate)) else {
+        return false;
+    };
+    let (cur_core, cur_pre, cand_core, cand_pre) = match (&current, &candidate) {
+        (VersionKey::Release(c), VersionKey::Release(n)) => (c, None, n, None),
+        (VersionKey::Pre(c, p), VersionKey::Release(n)) => (c, Some(p), n, None),
+        (VersionKey::Release(c), VersionKey::Pre(n, p)) => (c, None, n, Some(p)),
+        (VersionKey::Pre(c, p), VersionKey::Pre(n, q)) => (c, Some(p), n, Some(q)),
+    };
+    if cur_core != cand_core {
+        return cur_core < cand_core;
+    }
+    use std::cmp::Ordering;
+    let ord = match (cur_pre, cand_pre) {
+        (None, None) => Ordering::Equal,
+        // A pre-release ranks below its corresponding normal release.
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(a), Some(b)) => cmp_pre(a, b),
+    };
+    ord == Ordering::Less
 }
 
 /// Only allow characters that cannot turn a release tag into a different URL.
@@ -117,8 +212,49 @@ mod tests {
         assert!(!is_newer("0.2.7", "not-a-version"));
         assert!(!is_newer("0.2.7", "0.2."));
         assert!(!is_newer("0.2.7", ""));
+        assert!(!is_newer("0.2.7", "0.2.8-"));
+        assert!(!is_newer("0.2.7", "0.2.8."));
+        assert!(!is_newer("0.2.7", "0.2.8-beta..1"));
+        assert!(!is_newer("0.2.7", "0.2.16.beta..1"));
         assert!(!valid_version("https://evil.example/v0.3.0"));
         assert!(valid_version("0.2.10"));
+        assert!(valid_version("0.2.16-beta.1"));
+    }
+
+    #[test]
+    fn prerelease_ordering_follows_semver() {
+        // Older numeric release sees a newer prerelease.
+        assert!(is_newer("0.2.15", "0.2.16-beta"));
+        // Prerelease of same core ranks below the final release.
+        assert!(is_newer("0.2.16-beta", "0.2.16"));
+        assert!(!is_newer("0.2.16", "0.2.16-beta"));
+        assert!(is_newer("0.2.16", "0.2.17-beta"));
+        // Prerelease sequence ordering.
+        assert!(is_newer("0.2.16-alpha", "0.2.16-beta"));
+        assert!(is_newer("0.2.16-beta", "0.2.16-beta.1"));
+        assert!(is_newer("0.2.16-beta.1", "0.2.16-beta.2"));
+        assert!(is_newer("0.2.16-beta.2", "0.2.16-beta.10"));
+        assert!(!is_newer("0.2.16-beta.2", "0.2.16-beta.2"));
+        assert!(!is_newer("0.2.16-beta", "0.2.16-alpha"));
+        // Numeric pre-release ids sort below alphanumeric ones.
+        assert!(is_newer("0.2.16-1", "0.2.16-alpha"));
+        // Build metadata is ignored.
+        assert!(!is_newer("0.2.16+build1", "0.2.16+build2"));
+        assert!(is_newer("0.2.15+abc", "0.2.16-beta+def"));
+    }
+
+    #[test]
+    fn dot_suffixed_prerelease_tags_are_parsed() {
+        // `0.2.16.beta` equivalent to `0.2.16-beta`.
+        assert!(is_newer("0.2.15", "0.2.16.beta"));
+        assert!(is_newer("0.2.16.beta", "0.2.16"));
+        assert!(!is_newer("0.2.16", "0.2.16.beta"));
+        assert!(is_newer("0.2.16.alpha", "0.2.16.beta"));
+        assert!(is_newer("0.2.16.beta.1", "0.2.16.beta.2"));
+        assert!(is_newer("0.2.16-beta", "0.2.16.beta.1"));
+        assert!(!is_newer("0.2.16.beta", "0.2.16-beta"));
+        assert!(!is_newer("0.2.16.beta", "0.2.16.beta"));
+        assert!(is_newer("0.2.15+abc", "0.2.16.beta+def"));
     }
 }
 
