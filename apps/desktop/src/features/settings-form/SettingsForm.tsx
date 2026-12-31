@@ -636,7 +636,7 @@ export function SettingsForm() {
               />
               <Button
                 type="button"
-                variant="outline"
+                variant="secondary"
                 disabled={clearingProxy}
                 onClick={() => void clearSystemProxy()}
               >
