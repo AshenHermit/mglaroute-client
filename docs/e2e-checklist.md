@@ -504,6 +504,25 @@ both must reach `user_version = 11` without losing existing profiles.
       stop, config/PID sidecars are removed from temp, and partial results stay
       visible without re-sorting.
 
+## Clear system proxy (manual, Windows/Linux)
+
+- [ ] With the app connected (or after a crash that left WinInet pointing at the
+      client's loopback auth relay), open **Settings → General** and click
+      **Clear system proxy**. Expected: `ProxyEnable = 0`, `ProxyServer = ""`,
+      `ProxyOverride = ""`, `AutoConfigURL = ""`, per-connection WinInet flags
+      reset to `PROXY_TYPE_DIRECT`, and `proxy_previous.json` removed from app
+      data; notice reads `System proxy cleared`. On Linux all
+      `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` spellings and GNOME
+      proxy settings are cleared.
+- [ ] Click **Clear system proxy** while disconnected and with a user-configured
+      system proxy present. Expected: only the user's own proxy is overwritten —
+      do not use **Clear system proxy** to diagnose an unrelated proxy.
+- [ ] Trigger a stranded-proxy crash: connect, kill the process so the relay
+      stays set in WinInet and `proxy_previous.json` remains, then relaunch and
+      connect. Expected: startup self-healing clears the stranded loopback proxy
+      before capturing the previous state, so the new connection does not
+      restore the dead relay.
+
 ## Not covered by this checklist
 
 TUN on Windows, functional anti-DPI, Clash YAML / sing-box / v2ray JSON

@@ -15,7 +15,7 @@ import { UnitInput } from "../../components/ui/unit-input";
 import { SettingDetails } from "./setting-details";
 import { Select, Textarea } from "../../components/ui/field";
 import { Switch } from "../../components/ui/switch";
-import { invoke } from "../../lib/invoke";
+import { commandErrorCode, invoke } from "../../lib/invoke";
 import { useAppStore } from "../../stores/app.store";
 import {
   SERVICE_PROBE_FIELD_LABELS,
@@ -190,6 +190,7 @@ export function SettingsForm() {
   const setNotice = useAppStore((store) => store.setNotice);
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [clearingProxy, setClearingProxy] = useState(false);
 
   const {
     control,
@@ -302,6 +303,22 @@ export function SettingsForm() {
 
   const setText = (field: TextField) => (value: string) => {
     setValue(field, value, { shouldDirty: true, shouldValidate: true });
+  };
+
+  const clearSystemProxy = async () => {
+    setClearingProxy(true);
+    try {
+      await invoke("system_proxy_clear");
+      setNotice("System proxy cleared");
+    } catch (error) {
+      if (commandErrorCode(error) === "connection_busy") {
+        setNotice("Connection operation in progress");
+      } else {
+        setNotice("Proxy clear failed");
+      }
+    } finally {
+      setClearingProxy(false);
+    }
   };
 
   const setConnectionHost = (value: string) => {
@@ -617,6 +634,14 @@ export function SettingsForm() {
                 value={numberValue("localProxyPort")}
                 onChange={setNumber("localProxyPort")}
               />
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={clearingProxy}
+                onClick={() => void clearSystemProxy()}
+              >
+                {clearingProxy ? "Clearing…" : "Clear system proxy"}
+              </Button>
             </SettingRow>
             <SettingRow
               title="Ping URL"

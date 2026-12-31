@@ -309,6 +309,21 @@ buttons and `reset` on load/save/immediate-persist; 41-command registry unchange
 Spec: `docs/backlog/2026-12-30-ui-comfort-settings-ready-spec.md`.
 Plan: `docs/superpowers/plans/2026-12-30-ui-comfort-settings.md`.
 
+Clear system proxy escape hatch implemented: `ProxyBackend::clear` plus a
+`system_proxy_clear` command (42-command registry) exposed as
+**Settings → General → Clear system proxy**. On Windows it mirrors v2rayN
+`UnsetProxy`: `INTERNET_OPTION_PER_CONNECTION_OPTION` with
+`INTERNET_PER_CONN_FLAGS = PROXY_TYPE_DIRECT` for the LAN connection,
+`ProxyEnable = 0` with empty `ProxyServer`/`ProxyOverride`/`AutoConfigURL`,
+WinInet refresh broadcast and removal of `proxy_previous.json`; on Linux it
+clears both lower/upper proxy env spellings and GNOME proxy settings. The
+command takes `connection_permit`, clears `desired_connected`, tears down a
+live connection first but still attempts the proxy clear even if teardown
+fails, and uses fixed notices only. Pre-connect self-healing clears a stranded
+loopback proxy (ephemeral AuthRelay port) only when `proxy_previous.json`
+exists, so an unrelated user loopback proxy is never touched. Manual pass:
+`docs/e2e-checklist.md` → "Clear system proxy (manual, Windows/Linux)".
+
 ## Stack (fixed by operator)
 
 - pnpm workspace + Nx. Node 22+.
@@ -510,8 +525,8 @@ docs/superpowers/specs/   design docs
   closed `COMMANDS` registry (`CommandName`, `CommandArgs`, `CommandResponse`).
   Frontend `invoke(name, args?)` in `apps/desktop/src/lib/invoke.ts` derives args
   and response schema from the name; generic `invokeWithSchemas` is module-private.
-  Rust `command_list!` in `apps/desktop/src-tauri/src/lib.rs` matches the 40
-  `COMMANDS`; `apps/desktop/src-tauri/src/commands/mod.rs` is a facade over
+  Rust `command_list!` in `apps/desktop/src-tauri/src/lib.rs` matches the
+  42 `COMMANDS`; `apps/desktop/src-tauri/src/commands/mod.rs` is a facade over
   domain modules so command names/imports stay stable. Design (status
   `accepted`):
   `docs/superpowers/specs/2026-12-08-typed-tauri-command-surface-design.md`. Plan:

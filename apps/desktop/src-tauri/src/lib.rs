@@ -71,6 +71,7 @@ command_list!(
     connection_status,
     connection_connect,
     connection_disconnect,
+    system_proxy_clear,
     feed_services,
     platform_info,
     anti_dpi_status,
