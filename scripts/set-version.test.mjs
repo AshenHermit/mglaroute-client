@@ -1,13 +1,29 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
 import { replaceVersion, parseVersion } from "./set-version.mjs";
+import { normalizeVersion } from "./version.mjs";
 
 describe("set-version", () => {
   it("accepts plain semver and rejects malformed versions", () => {
     assert.equal(parseVersion("1.2.3"), "1.2.3");
     assert.equal(parseVersion("0.2.0-beta.1"), "0.2.0-beta.1");
+    assert.equal(parseVersion("0.2.16.beta"), "0.2.16-beta");
+    assert.equal(parseVersion("0.2.16.beta.1"), "0.2.16-beta.1");
     assert.throws(() => parseVersion("v1.2.3"), /Invalid version/);
     assert.throws(() => parseVersion("1.2"), /Invalid version/);
+    assert.throws(() => parseVersion("0.2.16."), /Invalid version/);
+  });
+
+  it("normalizes dot-suffixed and v-prefixed tags to Cargo-compatible semver", () => {
+    assert.equal(normalizeVersion("0.2.16.beta"), "0.2.16-beta");
+    assert.equal(normalizeVersion("0.2.16-beta.1"), "0.2.16-beta.1");
+    assert.equal(normalizeVersion("v0.2.16.beta", { allowV: true }), "0.2.16-beta");
+    assert.equal(normalizeVersion("v1.2.3"), null);
+    assert.equal(normalizeVersion("0.2.16"), "0.2.16");
+    assert.equal(normalizeVersion("0.2.16.beta.1"), "0.2.16-beta.1");
+    assert.equal(normalizeVersion("0.2.16.beta+build.1"), "0.2.16-beta+build.1");
+    assert.equal(normalizeVersion("0.2.16-beta"), "0.2.16-beta");
+    assert.equal(normalizeVersion("not-a-version"), null);
   });
 
   it("replaces only the top-level JSON version and preserves formatting", () => {

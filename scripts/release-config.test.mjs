@@ -89,7 +89,12 @@ describe("release config wiring", () => {
     contains(workflow, "RELEASE_TAG: ${{ github.ref_name }}");
     contains(workflow, "ConvertFrom-Json");
     contains(workflow, "tauri.conf.json");
-    contains(workflow, '$expected = "v$version"');
+    contains(workflow, "scripts/version.mjs");
+  });
+
+  it("marks pre-release tags as GitHub pre-releases", () => {
+    contains(workflow, "Detect pre-release tag");
+    contains(workflow, "--prerelease");
   });
 
   it("bundles geoip.dat and geosite.dat as Tauri resources", () => {

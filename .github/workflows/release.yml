@@ -30,15 +30,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       # Fail before building if the tag and the packaged version drift.
+      # Dot-suffixed tags like `v0.2.16.beta` normalize to `0.2.16-beta`.
       - name: Guard tag matches tauri.conf.json version
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $version = (Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $expected = "v$version"
-          if ($env:RELEASE_TAG -ne $expected) {
-            throw "Release tag '$env:RELEASE_TAG' does not match tauri.conf.json version $version (expected '$expected')"
+          $expectedTag = "v$(node scripts/version.mjs $version)"
+          if ($env:RELEASE_TAG -ne $expectedTag) {
+            throw "Release tag '$env:RELEASE_TAG' does not match tauri.conf.json version $version (expected '$expectedTag')"
           }
 
       - run: pnpm binaries:fetch
@@ -109,7 +110,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          version=$(node scripts/version.mjs "$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")")
           expected="v$version"
           if [ "$RELEASE_TAG" != "$expected" ]; then
             echo "Release tag '$RELEASE_TAG' does not match tauri.conf.json version $version (expected '$expected')" >&2
@@ -204,7 +205,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          version=$(node scripts/version.mjs "$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")")
           expected="v$version"
           if [ "$RELEASE_TAG" != "$expected" ]; then
             echo "Release tag '$RELEASE_TAG' does not match tauri.conf.json version $version (expected '$expected')" >&2
@@ -332,9 +333,19 @@ jobs:
           chmod +x scripts/generate-release-notes.sh
           ./scripts/generate-release-notes.sh "${{ github.ref_name }}" "${{ github.repository }}"
 
+      - name: Detect pre-release tag
+        id: release-kind
+        run: |
+          normalized=$(node scripts/version.mjs "${{ github.ref_name }}")
+          if [[ "$normalized" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Generate latest.json
         run: |
-          version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          version=$(node scripts/version.mjs "$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")")
           node scripts/generate-latest-json.mjs "$version" "${{ github.ref_name }}" "${{ github.repository }}" dist
 
       - name: Publish release
@@ -356,9 +367,15 @@ jobs:
             dist/latest.json
           )
 
+          extra_flags=()
+          if [ "${{ steps.release-kind.outputs.prerelease }}" = "true" ]; then
+            extra_flags+=(--prerelease)
+          fi
+
           echo "Publishing assets:"; printf '  %s\n' "${assets[@]}"
           gh release create "$tag" \
             --title "mglaroute $tag" \
             --notes-file release-notes.md \
             --verify-tag \
+            "${extra_flags[@]}" \
             "${assets[@]}"

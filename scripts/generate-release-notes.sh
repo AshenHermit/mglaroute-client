@@ -27,6 +27,7 @@ set -euo pipefail
 tag=${1:?usage: generate-release-notes.sh <tag> [owner/repo] [end_ref]}
 repo=${2:-${REPO:-}}
 end_ref=${3:-$tag}
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 if [ -z "$repo" ]; then
   origin_url=$(git config --get remote.origin.url 2>/dev/null || echo "")
@@ -55,8 +56,8 @@ fi
 out=release-notes.md
 : > "$out"
 
-# Pre-release banner (e.g. v1.2.0-next.1, v1.2.0-rc.1, v1.2.0-beta).
-if printf '%s' "$tag" | grep -Eq -- '-(next|rc|alpha|beta|pre)[.-]?'; then
+# Pre-release banner (e.g. v1.2.0-beta, v1.2.0.beta).
+if [ -n "$(printf '%s' "${tag#v}" | sed -nE 's/^[0-9]+\.[0-9]+\.[0-9]+([.-].+)$/\1/p')" ]; then
   heading="Pre-release $tag"
   echo "> **This is a pre-release.** It may be unstable and is intended for testing purposes." >> "$out"
   echo "" >> "$out"

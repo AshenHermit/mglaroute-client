@@ -1,8 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-
-const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+import { normalizeVersion } from "./version.mjs";
 
 export const VERSION_TARGETS = [
   { path: "package.json", kind: "json" },
@@ -13,10 +12,11 @@ export const VERSION_TARGETS = [
 ];
 
 export function parseVersion(value) {
-  if (!SEMVER.test(value ?? "")) {
+  const normalized = normalizeVersion(value);
+  if (!normalized) {
     throw new Error(`Invalid version ${JSON.stringify(value)}; expected semver like 0.2.0`);
   }
-  return value;
+  return normalized;
 }
 
 function splitLines(text) {
@@ -102,8 +102,9 @@ if (invokedDirectly) {
     process.exit(1);
   }
   try {
+    const parsed = parseVersion(version);
     for (const result of setVersion(process.cwd(), version)) {
-      console.log(`${result.changed ? "updated" : "unchanged"} ${result.path} -> ${version}`);
+      console.log(`${result.changed ? "updated" : "unchanged"} ${result.path} -> ${parsed}`);
     }
   } catch (error) {
     console.error(error.message);
