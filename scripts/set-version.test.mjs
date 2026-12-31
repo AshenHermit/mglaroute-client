@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { describe, it } from "vitest";
 import { replaceVersion, parseVersion } from "./set-version.mjs";
 import { normalizeVersion } from "./version.mjs";
@@ -24,6 +25,13 @@ describe("set-version", () => {
     assert.equal(normalizeVersion("0.2.16.beta+build.1"), "0.2.16-beta+build.1");
     assert.equal(normalizeVersion("0.2.16-beta"), "0.2.16-beta");
     assert.equal(normalizeVersion("not-a-version"), null);
+  });
+
+  it("prints the normalized version from the CLI", () => {
+    const out = execFileSync(process.execPath, ["scripts/version.mjs", "v0.2.16.beta"], {
+      encoding: "utf8",
+    }).trim();
+    assert.equal(out, "0.2.16-beta");
   });
 
   it("replaces only the top-level JSON version and preserves formatting", () => {
