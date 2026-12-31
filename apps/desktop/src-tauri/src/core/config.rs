@@ -367,7 +367,7 @@ fn mixed_inbound_with_auth(
             "auth": "password",
             "noauth": false,
             "udp": false,
-            "accounts": { username.as_str(): password.as_str() },
+            "accounts": [{"user": username.as_str(), "pass": password.as_str()}],
         },
         "sniffing": {"enabled": false},
     })
@@ -1409,7 +1409,11 @@ mod tests {
         assert_eq!(inbound["noauth"], false);
         assert_eq!(inbound["settings"]["auth"], "password");
         assert_eq!(inbound["settings"]["udp"], false);
-        assert_eq!(inbound["settings"]["accounts"]["auth-user"], "auth-pass");
+        // Xray SocksServerConfig.accounts is []*conf.SocksAccount, not a map.
+        assert_eq!(
+            inbound["settings"]["accounts"],
+            json!([{"user": "auth-user", "pass": "auth-pass"}])
+        );
         assert_eq!(config["dns"]["tag"], "dns_out");
         assert_eq!(config["dns"]["servers"][0], "https://doh.pub/dns-query");
         assert_eq!(config["routing"]["rules"][0]["inboundTag"][0], "dns_out");
@@ -1485,7 +1489,7 @@ mod tests {
         let profile = vless_profile("a", 443);
         let snapshot = desktop_snapshot(&profile, 10808);
         let config = build_connection_config(&snapshot, &[], &[], None).expect("config");
-        let expected = r#"{"inbounds":[{"listen":"0.0.0.0","noauth":false,"port":10808,"protocol":"mixed","settings":{"accounts":{"test-user":"test-pass"},"auth":"password","noauth":false,"udp":false},"sniffing":{"enabled":false},"tag":"proxy-in"}],"log":{"loglevel":"warning"},"outbounds":[{"mux":{"enabled":false},"protocol":"vless","settings":{"address":"node.example.com","encryption":"none","flow":"","id":"a","level":0,"port":443},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"tls.example.com"},"wsSettings":{"headers":{"Host":"h.example.com"},"path":"/p"}},"tag":"proxy-out"},{"protocol":"freedom","settings":{},"tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"direct","type":"field"},{"inboundTag":["proxy-in"],"outboundTag":"proxy-out","type":"field"}]}}"#;
+        let expected = r#"{"inbounds":[{"listen":"0.0.0.0","noauth":false,"port":10808,"protocol":"mixed","settings":{"accounts":[{"pass":"test-pass","user":"test-user"}],"auth":"password","noauth":false,"udp":false},"sniffing":{"enabled":false},"tag":"proxy-in"}],"log":{"loglevel":"warning"},"outbounds":[{"mux":{"enabled":false},"protocol":"vless","settings":{"address":"node.example.com","encryption":"none","flow":"","id":"a","level":0,"port":443},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"tls.example.com"},"wsSettings":{"headers":{"Host":"h.example.com"},"path":"/p"}},"tag":"proxy-out"},{"protocol":"freedom","settings":{},"tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"ip":["127.0.0.0/8","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.0.0/16","::1/128","fc00::/7","fe80::/10"],"outboundTag":"direct","type":"field"},{"inboundTag":["proxy-in"],"outboundTag":"proxy-out","type":"field"}]}}"#;
         assert_eq!(serde_json::to_string(&config).expect("serialize"), expected);
         assert!(config.get("dns").is_none(), "desktop config must have no dns key");
     }
