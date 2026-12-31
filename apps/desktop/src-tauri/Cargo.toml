@@ -1,6 +1,6 @@
 [package]
 name = "mglaroute-client"
-version = "0.2.12"
+version = "0.2.20-beta"
 description = "mglaroute VPN client"
 edition = "2021"
 rust-version = "1.90"
